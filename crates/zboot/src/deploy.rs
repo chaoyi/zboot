@@ -782,7 +782,7 @@ fn revalidate_inputs(review: &CoreReview) -> io::Result<()> {
     if review
         .factory
         .as_ref()
-        .map(|f| factory::root_tar::inspect(&f.path).map(|now| now != *f))
+        .map(|f| factory::root_tar::unchanged(f).map(|same| !same))
         .transpose()?
         .unwrap_or(false)
         || review.artifacts.revalidate().is_err()

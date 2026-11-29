@@ -4,7 +4,8 @@
 //! hardlink to an earlier regular member), and the boot checks: each
 //! `boot/vmlinuz-R` has `boot/initrd.img-R` and a ZFS module under
 //! `lib/modules/R` (merged or not), and every initrd has its kernel. Deploy
-//! repeats the scan while extracting from the same bytes.
+//! verifies the admitted digest before and while streaming the archive into
+//! GNU tar.
 //!
 //! A GNU sparse 1.0 member, which `tar --format=pax --sparse` writes for a
 //! file with holes (mmdebstrap 1.7 always passes `--sparse`, and on
@@ -22,10 +23,10 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::fd::AsFd,
     os::unix::ffi::OsStrExt,
-    os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
@@ -514,11 +515,21 @@ impl<R: Read> Read for Hashing<R> {
 }
 
 fn open(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| refuse(format!("root tar {}: {e}", path.display())))?;
+    let fd = rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS | rustix::fs::ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| {
+        refuse(format!(
+            "root tar {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
+    let file = File::from(fd);
     if !file.metadata()?.is_file() {
         return Err(refuse("a root tar must be a regular file"));
     }
@@ -889,17 +900,31 @@ pub fn copy_kernel(
     copy_member(admitted, &format!("boot/vmlinuz-{release}"), read, output)
 }
 
-/// Extract the admitted tar into the empty `root`. The same file is scanned
-/// and hashed again first and after `tar` read it, so the bytes extracted
-/// are the bytes reviewed.
+/// Whether `admitted.path` still holds the exact bytes of `admitted`,
+/// without re-decompressing the archive.
+pub fn unchanged(admitted: &RootTar) -> io::Result<bool> {
+    let mut file = open(&admitted.path)?;
+    Ok(hash(&mut file)?
+        == ImageFile {
+            sha256: admitted.sha256.clone(),
+            bytes: admitted.bytes,
+        })
+}
+
+/// Extract the admitted tar into the empty `root`. The file is hashed before
+/// `tar` starts (refusing a changed archive before any write) and hashed again
+/// as its bytes stream into `tar`, proving the extracted bytes equal `admitted`
+/// without re-decompressing the archive.
 pub fn extract(admitted: &RootTar, root: &Path) -> io::Result<()> {
     if std::fs::read_dir(root)?.next().is_some() {
         return Err(refuse("extraction needs an empty BE root"));
     }
     let mut file = open(&admitted.path)?;
-    let (mut again, _) = scan(&mut file, &admitted.path)?;
-    again.path = admitted.path.clone();
-    if again != *admitted {
+    let expected = ImageFile {
+        sha256: admitted.sha256.clone(),
+        bytes: admitted.bytes,
+    };
+    if hash(&mut file)? != expected {
         return Err(refuse("root tar changed since it was reviewed"));
     }
     file.seek(SeekFrom::Start(0))?;
@@ -908,7 +933,7 @@ pub fn extract(admitted: &RootTar, root: &Path) -> io::Result<()> {
     if admitted.zstd {
         command.arg("--zstd");
     }
-    let status = zfs_tools::engine::native::announced(
+    let mut child = zfs_tools::engine::native::announced(
         command
             .args([
                 "--xattrs",
@@ -921,24 +946,53 @@ pub fn extract(admitted: &RootTar, root: &Path) -> io::Result<()> {
             ])
             .arg("--directory")
             .arg(root)
-            .stdin(Stdio::from(file.try_clone()?))
+            .stdin(Stdio::piped())
             .env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .env("LC_ALL", "C")
             .stdout(io::stderr().as_fd().try_clone_to_owned()?),
     )
-    .status()?;
-    file.seek(SeekFrom::Start(0))?;
-    if hash(&mut file)?
-        != (ImageFile {
-            sha256: admitted.sha256.clone(),
-            bytes: admitted.bytes,
-        })
-    {
+    .spawn()?;
+    let mut stdin = Some(child.stdin.take().expect("stdin was piped"));
+    let mut hasher = Sha256::new();
+    let mut streamed = 0_u64;
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut read_err = None;
+    let mut write_err = None;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        };
+        hasher.update(&buf[..n]);
+        streamed += n as u64;
+        if let Some(pipe) = stdin.as_mut()
+            && let Err(err) = pipe.write_all(&buf[..n])
+        {
+            if err.kind() != io::ErrorKind::BrokenPipe {
+                write_err = Some(err);
+            }
+            stdin = None;
+        }
+    }
+    drop(stdin);
+    let status = child.wait()?;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if streamed != expected.bytes || format!("{:x}", hasher.finalize()) != expected.sha256 {
         return Err(refuse("root tar changed during extraction"));
     }
     if !status.success() {
         return Err(refuse(format!("root tar extraction failed ({status})")));
+    }
+    if let Some(err) = write_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1270,14 +1324,61 @@ pub(crate) mod tests {
         let path = scratch.0.join("root.tar");
         tar_of(&path, &bootable(), false);
         let admitted = inspect(&path).unwrap();
+        assert!(unchanged(&admitted).unwrap());
         let mut entries = bootable();
         entries.push(("etc/", tar::EntryType::Directory, None));
         std::fs::remove_file(&path).unwrap();
         tar_of(&path, &entries, false);
+        assert!(!unchanged(&admitted).unwrap());
         let root = scratch.0.join("root");
         std::fs::create_dir(&root).unwrap();
         assert!(extract(&admitted, &root).is_err());
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn streaming_extraction_succeeds_for_plain_and_zstd_root_tars() {
+        let uid = u64::from(rustix::process::getuid().as_raw());
+        let gid = u64::from(rustix::process::getgid().as_raw());
+        for zstd in [false, true] {
+            let scratch = Scratch::new();
+            let path = scratch
+                .0
+                .join(if zstd { "root.tar.zst" } else { "root.tar" });
+            let file = File::create(&path).unwrap();
+            let writer: Box<dyn io::Write> = if zstd {
+                Box::new(
+                    zstd::stream::write::Encoder::new(file, 1)
+                        .unwrap()
+                        .auto_finish(),
+                )
+            } else {
+                Box::new(file)
+            };
+            let mut builder = tar::Builder::new(writer);
+            for (name, kind, link) in bootable() {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_uid(uid);
+                header.set_gid(gid);
+                header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+                header.set_size(if kind.is_file() { 1 } else { 0 });
+                if let Some(link) = link {
+                    header.set_link_name(link).unwrap();
+                }
+                header.set_path(name).unwrap();
+                header.set_cksum();
+                let data: &[u8] = if kind.is_file() { b"x" } else { b"" };
+                builder.append(&header, data).unwrap();
+            }
+            builder.into_inner().unwrap();
+            let admitted = inspect(&path).unwrap();
+            assert!(unchanged(&admitted).unwrap());
+            let root = scratch.0.join("root");
+            std::fs::create_dir(&root).unwrap();
+            extract(&admitted, &root).unwrap();
+            assert!(root.join("boot/vmlinuz-7.2.15+deb14-amd64").is_file());
+        }
     }
 
     /// The format options mmdebstrap 1.7 gives GNU tar for a root tar,
