@@ -43,8 +43,12 @@ partial outcome; no capture or retention workflow is atomic across commands.
 `run` discovers effective `zsnap:policy` assignments. An empty stream is due
 immediately. Existing streams are throttled by frequency, then queried for
 newly written bytes; zero skips capture (a scheduling heuristic, not proof of
-a quiescent application). It prunes each assigned stream independently and
-fails if any dataset fails. This crate installs no timer service.
+a quiescent application). A run uses its discovery inventory to skip idle
+datasets. If work is indicated, it reads current assignment and history again
+before capture or retention, and checks retention again after capture. Work
+that first becomes eligible after an idle check waits for the next run. It
+prunes each assigned stream independently and fails if any dataset fails.
+This crate installs no timer service.
 
 `prune` previews exact local snapshot incarnations; `-y` accepts that
 preview. Without `-y` it asks only when both stdin and stderr are terminals;

@@ -28,6 +28,7 @@ use crate::{
     transfer::{self, NativeTransfer, Phase, TransferProgress, TransferRequest, TransferStatus},
 };
 use serde::{Deserialize, Serialize};
+use zfs_tools::engine::escape_display as shown;
 use zfs_tools::engine::{
     Error, SnapshotRef, intent,
     management::{self, Endpoint, Ownership, PairRecord, Placement, Role},
@@ -326,12 +327,30 @@ pub fn primary_plan_with(
         target,
         &children.into_iter().collect::<Vec<_>>(),
     )?;
-    if source
-        .nodes
-        .values()
-        .chain(receiver.nodes.values())
-        .any(|n| n.origin.is_some() || !n.clone_dependents.is_empty())
-    {
+    let nodes = || source.nodes.values().chain(receiver.nodes.values());
+    // Forks are the common case, so name each: dropping it, or ending the
+    // pair before promoting it, is the way on.
+    let forks: std::collections::BTreeSet<String> = nodes()
+        .flat_map(|n| n.clone_dependents.iter())
+        .map(|name| zfs_tools::engine::escape_display(name))
+        .collect();
+    if let Some(first) = forks.first() {
+        return Err(refuse(if forks.len() == 1 {
+            format!(
+                "{first} is a fork of the pair's snapshots, so the pair cannot switch: drop it \
+                 first (`zboot drop {first}`), or end the pair with `zboot unpair` before \
+                 promoting it (a promoted fork takes the pair's snapshots with it)"
+            )
+        } else {
+            format!(
+                "{} are forks of the pair's snapshots, so the pair cannot switch: drop them \
+                 first (`zboot drop NAME` for each), or end the pair with `zboot unpair` before \
+                 promoting one (a promoted fork takes the pair's snapshots with it)",
+                forks.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        }));
+    }
+    if nodes().any(|n| n.origin.is_some()) {
         return Err(refuse(
             "a clone-connected tree cannot switch ownership; drop the clones first, or unpair \
              before promoting one (a promoted fork takes the pair's snapshots with it)",
@@ -774,8 +793,13 @@ fn run(
     }
     let id_str = id.clone().unwrap_or_default();
     let mut received = s.received.clone();
+    let target = shown(&s.target.name);
     if paired {
         let peer = s.peer.clone().unwrap();
+        let former = shown(&peer.name);
+        if step < 2 {
+            phase!("fencing {former}, the primary until now");
+        }
         if step < 1 {
             for d in tree(&state, &peer.name) {
                 let e = endpoint(&state, &d.name)?;
@@ -815,10 +839,15 @@ fn run(
         }
         if s.mode == Mode::CatchUp {
             if step < 3 {
+                phase!(
+                    "capturing {}, the final snapshot",
+                    shown(&capture_name(&peer.name, &id_str))
+                );
                 capture(b, &peer.name, &id_str)?;
                 reach(&mut journal, b, 3)?;
             }
             if step < 4 {
+                phase!("catching up {target} from {former}");
                 let j = journal
                     .as_mut()
                     .ok_or_else(|| refuse("a catch-up transfer runs only under its record"))?;
@@ -835,10 +864,12 @@ fn run(
                 j.reach_with(b, 4, next)?;
             }
         } else if step < 3 {
+            phase!("rolling {former} back to its common snapshots with {target}");
             roll_back(b, &peer.name, &s.target.name, s.boundary_txg.unwrap_or(0))?;
             reach(&mut journal, b, 3)?;
         }
         if step < 5 {
+            phase!("swapping roles: {target} becomes the primary, {former} its copy");
             reverse(
                 b,
                 &s.target,
@@ -848,6 +879,7 @@ fn run(
             reach(&mut journal, b, 5)?;
         }
     } else if s.mode == Mode::DeadPeer && step < 5 {
+        phase!("removing {target}'s pair record; its peer is gone");
         let state = PairBackend::observe(b)?;
         if let Some(record) = local_record(&state, &s.target.name)? {
             if Some(&record.pair_id) != s.pair_id.as_ref() {
@@ -861,6 +893,7 @@ fn run(
         reach(&mut journal, b, 5)?;
     }
     let approved = if step < 6 {
+        phase!("activating {target}");
         let state = PairBackend::observe(b)?;
         if paired {
             // Activate only the verified primary of this pair, with its peer
@@ -914,6 +947,7 @@ fn run(
             "active native roles changed before placement retirement",
         ));
     }
+    phase!("cleaning up the saved placements");
     retire_activation_placements(b, &s.target.name)?;
     let state = PairBackend::observe(b)?;
     let boot_default = match s.mode {
@@ -927,7 +961,10 @@ fn run(
                         s.target.name
                     ))
                 })?
-                .map(|h| b.hand_off_default(&h))
+                .map(|h| {
+                    phase!("moving the boot default to {}", shown(&h.dataset));
+                    b.hand_off_default(&h)
+                })
         }
         _ => None,
     };
@@ -935,6 +972,7 @@ fn run(
     if let Some(journal) = journal
         && boot_default.as_ref().is_none_or(|h| h.complete)
     {
+        phase!("closing the operation record");
         journal.finish(b)?;
     }
     Ok(PrimaryResult {

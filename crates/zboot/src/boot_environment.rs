@@ -56,14 +56,38 @@ pub(crate) fn roots(state: &NativeState) -> Vec<&Dataset> {
 /// and grants no kernel or command-line evidence.
 /// The returned scope binds the complete recursive tree for later revalidation.
 pub(crate) fn admit(state: &NativeState, name: &str) -> Result<(SnapshotScope, Ownership), Error> {
+    admit_mode(state, name, false)
+}
+
+/// [`admit`] for `fork`: a pair's working copy whose
+/// peer's pool is not imported is admitted on its own side's evidence, as
+/// `snapshot` admits it, and the scope names it in `peers_not_seen`. Booting
+/// it still needs [`admit`].
+pub(crate) fn admit_allowing_absent_peer(
+    state: &NativeState,
+    name: &str,
+) -> Result<(SnapshotScope, Ownership), Error> {
+    admit_mode(state, name, true)
+}
+
+fn admit_mode(
+    state: &NativeState,
+    name: &str,
+    absent_peer: bool,
+) -> Result<(SnapshotScope, Ownership), Error> {
     // Report the intentional secondary role before working-tree admission.
-    let ownership = root_ownership(state, name)?;
+    let ownership = root_ownership(state, name, absent_peer)?;
     if matches!(ownership, Ownership::Secondary { .. }) {
         return Err(Error::Refused(
             "secondary cannot boot as a writable environment".into(),
         ));
     }
-    let scope = SnapshotScope::plan_readonly_working(
+    let plan = if absent_peer {
+        SnapshotScope::plan_readonly_working_allowing_absent_peers
+    } else {
+        SnapshotScope::plan_readonly_working
+    };
+    let scope = plan(
         &state.inspection,
         &state.dataset_properties,
         &state.pool_properties,
@@ -76,7 +100,7 @@ pub(crate) fn admit(state: &NativeState, name: &str) -> Result<(SnapshotScope, O
 /// writable boot role. Restore still binds its recursive identities/snapshots
 /// independently; this helper validates shape and every member's native role.
 pub(crate) fn admit_restore_source(state: &NativeState, name: &str) -> Result<Ownership, Error> {
-    let ownership = root_ownership(state, name)?;
+    let ownership = root_ownership(state, name, false)?;
     if matches!(ownership, Ownership::Secondary { .. }) {
         for dataset in state
             .inspection
@@ -92,7 +116,7 @@ pub(crate) fn admit_restore_source(state: &NativeState, name: &str) -> Result<Ow
     }
 }
 
-fn root_ownership(state: &NativeState, name: &str) -> Result<Ownership, Error> {
+fn root_ownership(state: &NativeState, name: &str, absent_peer: bool) -> Result<Ownership, Error> {
     if crate::handoff::is_guided_restore_workspace_dataset(name) {
         return Err(Error::Refused(
             "guided restore workspace cannot boot".into(),
@@ -108,6 +132,9 @@ fn root_ownership(state: &NativeState, name: &str) -> Result<Ownership, Error> {
         return Err(Error::Refused(
             "boot eligibility requires a filesystem with mountpoint=/".into(),
         ));
+    }
+    if absent_peer {
+        return Ok(management::ownership_allowing_absent_peer(state, name)?.0);
     }
     Ok(management::ownership(state, name)?)
 }

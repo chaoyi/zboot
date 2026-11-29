@@ -1,10 +1,15 @@
 //! Pure admission and local-incarnation binding for future shared writers.
 //!
-//! Supported writers are unpaired trees and mutually validated versioned primaries.
+//! Supported writers are unpaired trees and mutually validated versioned primaries;
+//! `zboot snapshot`, and `zboot fork` of an existing snapshot, also take a
+//! primary whose peer's pool is not imported, on its own side's evidence
+//! ([`SnapshotScope::plan_allowing_absent_peers`]).
 //! Unknown management, passive copies and unfinished operations refuse admission. These plans do not
 //! authorize a native effect and do not acquire coordination themselves.
 
-use crate::engine::{Dataset, DatasetIdentity, Error, Inspection, native::PropertyInventory};
+use crate::engine::{
+    Dataset, DatasetIdentity, Error, Inspection, management::PeerAway, native::PropertyInventory,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +29,19 @@ pub struct SnapshotScope {
     require_writable: bool,
     roots: Vec<String>,
     datasets: Vec<DatasetRef>,
+    /// The pairs whose working copy was admitted while its peer's pool was
+    /// not imported (the `_allowing_absent_peers` plans only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peers_not_seen: Vec<PeerNotSeen>,
+    #[serde(skip)]
+    away: PeerAway,
+}
+
+/// A working copy in a scope whose pair peer was not seen.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PeerNotSeen {
+    pub working_copy: String,
+    pub peer: String,
 }
 
 impl SnapshotScope {
@@ -32,6 +50,9 @@ impl SnapshotScope {
     }
     pub fn datasets(&self) -> &[DatasetRef] {
         &self.datasets
+    }
+    pub fn peers_not_seen(&self) -> &[PeerNotSeen] {
+        &self.peers_not_seen
     }
 
     /// Require a complete imported, recursive Inspection and native `get all`
@@ -52,6 +73,29 @@ impl SnapshotScope {
             roots,
             true,
             true,
+            PeerAway::Refuse,
+        )
+    }
+
+    /// [`Self::plan`] for `zboot snapshot`, which also admits a pair's
+    /// working copy whose peer's pool is not imported, on its own side's
+    /// evidence, and names each such pair in [`Self::peers_not_seen`]. Its
+    /// revalidation admits the same way. A peer whose pool is imported is
+    /// validated as for `plan`.
+    pub fn plan_allowing_absent_peers(
+        inspection: &Inspection,
+        dataset_properties: &PropertyInventory,
+        pool_properties: &PropertyInventory,
+        roots: &[String],
+    ) -> Result<Self, Error> {
+        Self::plan_mode(
+            inspection,
+            dataset_properties,
+            pool_properties,
+            roots,
+            true,
+            true,
+            PeerAway::AdmitWorkingCopy,
         )
     }
 
@@ -70,6 +114,7 @@ impl SnapshotScope {
             datasets,
             false,
             true,
+            PeerAway::Refuse,
         )
     }
 
@@ -91,6 +136,7 @@ impl SnapshotScope {
             roots,
             recursive,
             false,
+            PeerAway::Refuse,
         )
     }
 
@@ -110,6 +156,27 @@ impl SnapshotScope {
             roots,
             true,
             false,
+            PeerAway::Refuse,
+        )
+    }
+
+    /// [`Self::plan_readonly_working`] for `zboot fork`, which also admits a
+    /// working copy whose peer's pool is not imported, as
+    /// [`Self::plan_allowing_absent_peers`] does.
+    pub fn plan_readonly_working_allowing_absent_peers(
+        inspection: &Inspection,
+        dataset_properties: &PropertyInventory,
+        pool_properties: &PropertyInventory,
+        roots: &[String],
+    ) -> Result<Self, Error> {
+        Self::plan_mode(
+            inspection,
+            dataset_properties,
+            pool_properties,
+            roots,
+            true,
+            false,
+            PeerAway::AdmitWorkingCopy,
         )
     }
 
@@ -120,6 +187,7 @@ impl SnapshotScope {
         roots: &[String],
         recursive: bool,
         require_writable: bool,
+        away: PeerAway,
     ) -> Result<Self, Error> {
         if !inspection.requested_datasets.is_empty() {
             return Err(refuse(
@@ -133,6 +201,7 @@ impl SnapshotScope {
             roots,
             recursive,
             require_writable,
+            away,
         )
     }
 
@@ -143,6 +212,7 @@ impl SnapshotScope {
         roots: &[String],
         recursive: bool,
         require_writable: bool,
+        away: PeerAway,
     ) -> Result<Self, Error> {
         if roots.is_empty() {
             return Err(Error::InvalidScope("empty capture scope".into()));
@@ -234,12 +304,19 @@ impl SnapshotScope {
                 refuse_management(properties, pool_name)?;
             }
         }
+        let mut peers_not_seen = BTreeSet::new();
         for dataset in &selected {
-            crate::engine::management::admit_working_parts(
+            if let Some(record) = crate::engine::management::admit_working_parts(
                 &inspection.datasets,
                 dataset_properties,
                 &dataset.name,
-            )?;
+                away,
+            )? {
+                peers_not_seen.insert(PeerNotSeen {
+                    working_copy: record.endpoint.name,
+                    peer: record.peer.name,
+                });
+            }
         }
         let mut datasets: Vec<_> = selected
             .into_iter()
@@ -254,6 +331,8 @@ impl SnapshotScope {
             require_writable,
             roots,
             datasets,
+            peers_not_seen: peers_not_seen.into_iter().collect(),
+            away,
         })
     }
 
@@ -284,6 +363,7 @@ impl SnapshotScope {
             &self.roots,
             true,
             false,
+            self.away,
         )?;
         if current != *self {
             return Err(refuse(
@@ -296,6 +376,8 @@ impl SnapshotScope {
     /// Re-run current admission and require the same exact recursive member set
     /// and local incarnations. The executor calls this again just
     /// before an effect; raw external mutations can still race sequential queries.
+    /// A peer that was not seen at planning and is seen now refuses too: the
+    /// scope's peers differ, and planning again validates the whole pair.
     pub fn revalidate(
         &self,
         inspection: &Inspection,
@@ -309,6 +391,7 @@ impl SnapshotScope {
             &self.roots,
             self.recursive,
             self.require_writable,
+            self.away,
         )?;
         if current != *self {
             return Err(refuse(

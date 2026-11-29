@@ -17,6 +17,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use zfs_tools::engine::escape_display as shown;
 use zfs_tools::engine::{
     DatasetIdentity, Error, Guid, ObjsetId, SnapshotRef, Txg,
     attachment::{self, Attachment, AttachmentBackend, Key, NativeAttachment},
@@ -314,6 +315,11 @@ pub trait TransferBackend: PairBackend + CaptureBackend + intent::Backend {
     }
     /// One property-free raw stream into the host's own `zfs receive`.
     fn stream(&mut self, stream: &LeafStream) -> Result<StreamOutcome, Error>;
+    /// The stream's size as `zfs send -n -P` estimates it, for its phase
+    /// line; `None` when unknown. Sends nothing.
+    fn estimate(&mut self, _stream: &LeafStream) -> Option<u64> {
+        None
+    }
     /// How ROOT's key is wrapped, read natively.
     fn wrapping(&mut self, root: &Endpoint) -> Result<Wrapping, Error>;
     /// `zfs load-key -n -L LOCATION ROOT` succeeds: the key at LOCATION opens
@@ -675,6 +681,9 @@ impl TransferBackend for NativeTransfer {
     }
     fn stream(&mut self, request: &LeafStream) -> Result<StreamOutcome, Error> {
         stream::leaf_replicate(request)
+    }
+    fn estimate(&mut self, request: &LeafStream) -> Option<u64> {
+        stream::leaf_estimate(request).ok().flatten()
     }
     fn wrapping(&mut self, root: &Endpoint) -> Result<Wrapping, Error> {
         self.properties(root)?;
@@ -3522,6 +3531,27 @@ fn a_failed_stream_is_described_in_words() {
     );
 }
 
+/// The phase line of one stream: what goes where, and its estimated size.
+fn sending_line(stream: &LeafStream, bytes: Option<u64>) -> String {
+    let size = bytes.map_or_else(
+        || "size unknown".to_owned(),
+        |bytes| format!("about {}", crate::device::size(bytes)),
+    );
+    match &stream.base {
+        Some(base) => format!(
+            "sending {} to {}, incremental from {} ({size})",
+            shown(&stream.boundary.name),
+            shown(&stream.destination),
+            shown(&base.name)
+        ),
+        None => format!(
+            "sending {} to {} ({size})",
+            shown(&stream.boundary.name),
+            shown(&stream.destination)
+        ),
+    }
+}
+
 /// Send what the destination lacks, decided from native state: a full stream
 /// of the source's first snapshot when the destination does not exist yet,
 /// then one incremental from its newest snapshot to the boundary. A retry
@@ -3534,6 +3564,10 @@ fn run_streams(
     let source = &operation.plan.source.members[""];
     let points = &source.bound.snapshots;
     let run = |stream: LeafStream, backend: &mut _| -> Result<(), Error> {
+        phase!(
+            "{}",
+            sending_line(&stream, TransferBackend::estimate(backend, &stream))
+        );
         let outcome = TransferBackend::stream(backend, &stream)?;
         if outcome.complete() {
             Ok(())
@@ -3727,7 +3761,10 @@ fn execute(
         refuse_running(&request(&operation.plan), backend)?;
     }
     verify_source(&PairBackend::observe(backend)?, operation, id, backend)?;
+    let source = shown(&operation.plan.source.endpoint.name);
+    let destination = shown(operation.plan.destination.name());
     if operation.progress.phase < Phase::Received {
+        phase!("holding {source}'s snapshots for the transfer");
         backend.set_property(
             &operation.plan.source.endpoint,
             &PropertyValue::Pending(id.into()),
@@ -3751,6 +3788,7 @@ fn execute(
             operation.progress.phase = Phase::Protected;
             save(record, operation, backend)?;
         }
+        phase!("fencing {destination} to receive");
         let receive_destination = receive::prepare(record, operation, id, backend)?;
         let finished = receive::finish(record, operation, id, backend, false)?;
         if finished {
@@ -3815,6 +3853,7 @@ fn execute(
                         "native stream did not produce the complete fenced copy",
                     ));
                 }
+                phase!("verifying {destination}");
                 let after = PairBackend::observe(backend)?;
                 let destination = endpoint(&after, operation.plan.destination.name())?;
                 backend.sync(&destination)?;
@@ -3858,6 +3897,7 @@ fn execute(
         save(record, operation, backend)?;
     }
     if operation.progress.phase == Phase::Activating {
+        phase!("recording {destination} as {source}'s copy");
         verify_source(&PairBackend::observe(backend)?, operation, id, backend)?;
         operation.received = Some(verify_received(
             &PairBackend::observe(backend)?,
@@ -3903,6 +3943,7 @@ fn execute(
     let clean = clean_state(&state, operation, id)?;
     management::ownership(&clean, &operation.plan.source.endpoint.name)?;
     management::ownership(&clean, operation.plan.destination.name())?;
+    phase!("releasing the holds on {source}'s snapshots");
     let tag = format!("zboot:transfer:{id}");
     for point in operation
         .plan

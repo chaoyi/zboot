@@ -44,7 +44,7 @@ This runs `sh tests/check.sh`, in order: `cargo fmt --all --check`;
 production code launch a child only through the announcing wrapper in
 `engine/native.rs`, and a grep that no other source lifts that rule; a dynamic build of `zboot-helpers`; the file-only Python suites in
 `tests/tooling` (the distribution helpers, the package's pending-operation
-gate, the signature probe, the key relink helper and the boot console
+gate and its `Replaces` of the earlier packages, the signature probe, the key relink helper and the boot console
 selection) and `tests/ci` (CI shard coverage and qualification checks);
 `tests/acceptance/test_fixtures.py`; and `tests/acceptance/run.py list`, which
 loads every case.
@@ -216,7 +216,7 @@ kills QEMU when the menu prints a phase, which lands at or after it.
 | small | `INCREMENTAL-IDENTITY-NATIVE` | per-dataset raw incrementals without properties into a locked receiver keep identities and local placement |
 | small | `INV-01-NATIVE` | recursive inventory: identities, encryption, stability across a rename |
 | small | `LOSS-NATIVE` | confirmed loss: `rollback` across a power cut, snapshot and tree `drop` |
-| small | `MAINTENANCE-NATIVE` | `chroot` into a BE, and its refusal of a paired secondary |
+| small | `MAINTENANCE-NATIVE` | `chroot` into a BE, and its refusal of a paired secondary; with the secondary's pool exported, `snapshot` and `fork` of the working copy, the fork a boot candidate and the working copy not, then `sync` with the fork in place |
 | small | `MENU-DISCOVERY-NATIVE` | the menu stays responsive while an import child holds the writer lock |
 | small | `MOVE-BY-PAIR` | moving a data leaf, a BE and a tree (leaf by leaf, into its own container) to another pool with `sync`, `primary`, `unpair --release-anchors` and `drop`, the boot default included |
 | small | `PAIR-REFUSALS-NATIVE` | `pair` refuses the same GUID with another IV set, and a dirty receiver head |
@@ -229,7 +229,7 @@ kills QEMU when the menu prints a phase, which lands at or after it.
 | small | `STOCK-RECEIVE-PROBE` | the OpenZFS facts the stock pipeline rests on, with `zfs` alone; see [Stock receive properties](DESIGN.md#stock-receive-properties) |
 | small | `STOCK-SYNC-NATIVE` | a pair end to end: copied properties local on the copy (`copies=2` governs the received blocks); zsnap prunes the working copy and refuses the fenced one; `sync` shows the pending deletion, an unattended sync keeps it, `--confirm` deletes it; a renamed snapshot matched by GUID; an interrupted sync abandoned and continued; `primary` and a sync back into an installer-made encrypted leaf under an equal passphrase wrapping, refused before data after `change-key`; a fenced zvol copy with no device, also after an import |
 | small | `TRANSFER-EXTERNAL-ER-NATIVE` | a locked leaf whose key comes from outside it becomes its own encryption root on another pool, its copied properties local |
-| small | `TRANSFER-NATIVE` | `sync` into an existing copy: refused until paired; push, with a child under the leaf reported and `sync --all` exiting 4; read-only pull |
+| small | `TRANSFER-NATIVE` | `sync` into an existing copy: refused until paired; push, with a child under the leaf reported and `sync --all` exiting 4; `snapshot` with the copy's pool exported, sent by the next `sync`; read-only pull |
 | small | `WIPE-NATIVE` | the imported-disk refusal, then confirmed metadata clearing of a virtio and an NVMe disk, verified by probes |
 | small | `WIPE-SANITIZE-NATIVE` | the native sanitize path on the emulated NVMe disk against a fake `nvme` (`guest/fake-nvme.sh`): a crypto erase seen running and verified on the disk, a sanitize already running after a power loss waited out first, a failed sanitize refused with nothing cleared, then a wipe in failure mode refused before any effect |
 | esp | `ESP-NATIVE` | one `esp` batch writes zboot's two fixed paths and keeps loader ownership on both imported-pool disks, reports an old-name zboot loader as stale and leaves it, leaves rescue media alone, installs after a typed answer and meets an ESP that turns read-only late; the files read back after a cold boot |

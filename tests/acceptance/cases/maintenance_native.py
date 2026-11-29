@@ -1,6 +1,8 @@
 """`zboot chroot`: private writable maintenance chroot of the selected BE, and
-the paired-secondary refusal."""
+the paired-secondary refusal; with the secondary's pool exported, a snapshot
+and a fork of the working copy, the fork bootable, then a sync."""
 from host.case import Boot
+from host.lifecycle import envelope, no_operation, prop
 
 ID = 'MAINTENANCE-NATIVE'
 GROUP = 'small'
@@ -41,3 +43,36 @@ def verdict(ev, check):
     check.equal(after.mounts, before.mounts, 'refusal left mounts unchanged')
     check(s.step('secondary-ran').rc != 0, 'the refused command never ran on the secondary')
     check.contains(s.step('secondary-root').out, 'etc', 'secondary BE content mounted for the check')
+
+    # The secondary's pool exported: a snapshot, then a fork of it, each
+    # saying once that the pair was not checked. The fork is not paired and
+    # is a boot candidate, the working copy is not; the next sync runs with
+    # the fork in place and sends the snapshot it was made from.
+    working, copy, fork = 'e2ea/maintenance', 'e2eb/maintenance', 'e2ea/away'
+    note = (f'zboot: the peer {copy} of {working} was not seen: its pool is not imported, '
+            'so the pair was not checked')
+    envelope(check, s.step('snapshot-away'), 'applied', 'snapshot without the peer')
+    check.equal(s.step('snapshot-away').err.splitlines().count(note + '; the snapshot is of this side only.'), 1,
+                'snapshot-away: says once that the pair was not checked')
+    preview = envelope(check, s.step('fork-away-preview'), 'preview', 'fork dry run without the peer', token=False)
+    check.equal((preview.get('result') or {}).get('peer_not_seen'), {'working_copy': working, 'peer': copy},
+                'the fork preview names the peer it did not see')
+    envelope(check, s.step('fork-away'), 'applied', 'fork without the peer')
+    for name in ('fork-away-preview', 'fork-away'):
+        check.equal(s.step(name).err.splitlines().count(note + '.'), 1,
+                    f'{name}: says once that the pair was not checked')
+    status = envelope(check, s.step('status-away'), 'applied', 'status without the peer').get('result') or {}
+    check(fork in status.get('boot_environments', []), f'{fork} is a boot environment')
+    attention = status.get('attention', [])
+    check(not any(line.startswith(fork + ':') for line in attention), f'the fork is not blocked: {attention}')
+    check(any(line.startswith(working + ': boot candidate blocked')
+              and 'peer unavailable for ownership validation' in line for line in attention),
+          f'the paired working copy is blocked without its peer: {attention}')
+    envelope(check, s.step('sync-away'), 'applied', 'sync with the fork in place')
+    after = s.observe('away-after')
+    check.equal(prop(after, fork, 'origin'), working + '@away', 'the fork is a clone of the snapshot')
+    check.equal(prop(after, fork, 'zboot:pair'), '-', 'the fork is not paired')
+    check.equal((after.datasets.get(copy + '@away') or {}).get('guid'),
+                (after.datasets.get(working + '@away') or {}).get('guid'),
+                'the next sync sent the snapshot the fork was made from')
+    no_operation(check, after, 'after the fork and the sync')

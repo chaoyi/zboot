@@ -55,10 +55,15 @@ pub struct Status {
     /// Datasets below a boot environment or a paired leaf; each parent is
     /// also in `attention`.
     pub child_datasets: Vec<Children>,
-    /// Boot environments `boot_environment::admit` refuses; each one's
-    /// reason is in `attention`.
+    /// Presentation of boot refusals. Every refused root still skips kernel probing.
     #[serde(skip)]
-    blocked: BTreeSet<String>,
+    boot_refusals: BTreeMap<String, BootRefusal>,
+}
+
+#[derive(Debug)]
+enum BootRefusal {
+    ReadOnlyCopy,
+    NeedsAttention,
 }
 
 /// The datasets below one boot environment or paired leaf, which fork, pair
@@ -321,23 +326,44 @@ fn from_state(
         validate_properties(&inventory, &properties)?;
         Some(properties)
     };
-    let mut attention: Vec<_> = boot_refusals
-        .iter()
-        .map(|(name, reason)| format!("{name}: boot candidate blocked: {reason}"))
-        .collect();
-    let one_time_boot = match crate::once::selected(state) {
-        Ok(target) => target.map(|target| target.name.clone()),
-        Err(error) => {
-            attention.push(format!("one-time boot blocked: {error}"));
-            None
-        }
-    };
+    let once = crate::once::selected(state);
+    let one_time_boot = once
+        .as_ref()
+        .ok()
+        .and_then(|target| target.map(|d| d.name.clone()));
     let defaults: Vec<_> = state
         .inspection
         .pools
         .iter()
         .filter_map(|pool| pool.bootfs.as_deref())
         .collect();
+    let mut attention = Vec::new();
+    let refused_roles = boot_refusals
+        .iter()
+        .map(|(name, reason)| {
+            // A blocker-free secondary relationship already verified native identity,
+            // reciprocal records, and the readonly/canmount fence. Boot selection
+            // makes even that ordinary role refusal actionable.
+            let read_only_copy = relationships.get(name).is_some_and(|relation| {
+                relation.role == Some(zfs_tools::engine::management::Role::Secondary)
+                    && relation.blockers.is_empty()
+            });
+            let refusal = if read_only_copy
+                && running_root.as_ref() != Some(name)
+                && one_time_boot.as_ref() != Some(name)
+                && !defaults.contains(&name.as_str())
+            {
+                BootRefusal::ReadOnlyCopy
+            } else {
+                attention.push(format!("{name}: boot candidate blocked: {reason}"));
+                BootRefusal::NeedsAttention
+            };
+            (name.clone(), refusal)
+        })
+        .collect();
+    if let Err(error) = once {
+        attention.push(format!("one-time boot blocked: {error}"));
+    }
     if defaults.len() > 1 && defaults.iter().any(|name| intersects(name)) {
         attention.push(format!(
             "more than one boot default: {}",
@@ -458,7 +484,7 @@ fn from_state(
         esps: None,
         disks: None,
         boot_environments,
-        blocked: boot_refusals.keys().cloned().collect(),
+        boot_refusals: refused_roles,
         kernels: if datasets.is_empty() {
             BTreeMap::new()
         } else {
@@ -660,7 +686,7 @@ fn pair_progress(relation: &Relationship) -> &'static str {
 }
 /// A boot environment's pair role and progress, from its own side:
 /// `primary of B, B behind`, `secondary of A, behind`, `... level`.
-fn pair_annotation(relation: &Relationship) -> Vec<String> {
+fn pair_annotation(relation: &Relationship, read_only_copy: bool) -> Vec<String> {
     use zfs_tools::engine::management::Role;
     let peer = esc(relation.peer.as_deref().unwrap_or("?"));
     let progress = match (relation.role, pair_progress(relation)) {
@@ -670,6 +696,9 @@ fn pair_annotation(relation: &Relationship) -> Vec<String> {
     };
     match relation.role {
         Some(Role::Primary) => vec![format!("primary of {peer}"), progress],
+        Some(Role::Secondary) if read_only_copy => {
+            vec![format!("read-only secondary of {peer}"), progress]
+        }
         Some(Role::Secondary) => vec![format!("secondary of {peer}"), progress],
         None => vec![progress],
     }
@@ -693,7 +722,8 @@ impl Status {
                     .find(|dataset| &dataset.name == name)
                     .unwrap();
                 let mut annotations = Vec::new();
-                if self.running_root.as_ref() == Some(name) {
+                let running = self.running_root.as_ref() == Some(name);
+                if running {
                     annotations.push("running".into());
                 }
                 if self
@@ -707,13 +737,28 @@ impl Status {
                 if self.one_time_boot.as_ref() == Some(name) {
                     annotations.push("once".into());
                 }
-                if let Some(relation) = self.relationships.get(name) {
-                    annotations.extend(pair_annotation(relation));
+                let relation = self.relationships.get(name);
+                let read_only_copy = matches!(
+                    self.boot_refusals.get(name),
+                    Some(BootRefusal::ReadOnlyCopy)
+                );
+                if let Some(relation) = relation {
+                    annotations.extend(pair_annotation(relation, read_only_copy));
                 }
                 if let Some(origin) = &dataset.origin {
                     annotations.push(format!("clone of {}", esc(origin)));
                 }
-                annotations.push(self.kernel_evidence(name).into());
+                let unprobed_running_primary = running
+                    && !self.boot_refusals.contains_key(name)
+                    && !self.kernels.contains_key(name)
+                    && self.inventory.requested_datasets.is_empty()
+                    && relation.is_some_and(|r| {
+                        r.role == Some(zfs_tools::engine::management::Role::Primary)
+                            && r.blockers.is_empty()
+                    });
+                if !read_only_copy && !unprobed_running_primary {
+                    annotations.push(self.kernel_evidence(name).into());
+                }
                 let label = numbers.map_or_else(String::new, |numbers| {
                     numbers.prefix(name, &dataset.identity)
                 });
@@ -829,8 +874,10 @@ impl Status {
         out
     }
     fn kernel_evidence(&self, name: &str) -> &'static str {
-        if self.blocked.contains(name) {
-            return "boot blocked (see Attention)";
+        match self.boot_refusals.get(name) {
+            Some(BootRefusal::ReadOnlyCopy) => return "read-only copy",
+            Some(BootRefusal::NeedsAttention) => return "boot blocked (see Attention)",
+            None => {}
         }
         match self.kernels.get(name) {
             Some(inventory) if inventory.error.is_some() => {
@@ -1742,10 +1789,35 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                pair_annotation(&relation(role, peer, history)).join(", "),
+                pair_annotation(&relation(role, peer, history), false).join(", "),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn plain_running_primary_omits_unprobed_kernel_note() {
+        use crate::tree::Backend;
+        use zfs_tools::engine::management::Role;
+        let state = fixture().observe().unwrap();
+        let status = status_with(
+            &state,
+            vec![],
+            BTreeMap::from([(
+                "a/ROOT/one".into(),
+                relation(Role::Primary, "b/ROOT/other", "equal"),
+            )]),
+        );
+        let short = status.render_short();
+        assert!(
+            short.lines().any(
+                |line| line == "  a/ROOT/one  running, default, primary of b/ROOT/other, level"
+            )
+        );
+        assert!(short.contains("a/ROOT/two  candidate, kernels unprobed"));
+        assert!(status.render().lines().any(
+            |line| line.contains("a/ROOT/one") && line.contains("candidate, kernels unprobed")
+        ));
     }
 
     #[test]
@@ -2073,6 +2145,101 @@ mod tests {
                 &record.counterpart().encode().unwrap(),
             );
         }
+    }
+
+    #[test]
+    fn a_validated_read_only_copy_is_quiet_unless_selected_to_boot() {
+        use crate::tree::Backend;
+        use zfs_tools::engine::management::Role;
+
+        let mut fake = fixture();
+        mutual_home(&mut fake, true);
+        fake.set("b/home", "mountpoint", "/");
+        fake.set("b/home", "readonly", "on");
+        fake.set("a/home", "quota", "1024");
+        let report = |fake: &mut crate::tree::fake::Fake, running: Option<&str>| {
+            let state = fake.observe().unwrap();
+            from_state(
+                &state,
+                vec!["b/home".into()],
+                false,
+                running.map(str::to_owned),
+                crate::restore::Listing {
+                    operations: vec![],
+                    orphans: vec![],
+                },
+                BTreeMap::from([(
+                    "b/home".into(),
+                    relation(Role::Secondary, "a/home", "equal"),
+                )]),
+            )
+            .unwrap()
+        };
+        let mut status = report(&mut fake, None);
+        add_kernels(&mut status, |_| panic!("a secondary must never be probed"));
+        assert!(
+            status
+                .render_short()
+                .contains("b/home  read-only secondary of a/home, level")
+        );
+        assert!(
+            !status
+                .attention
+                .iter()
+                .any(|s| s.contains("boot candidate blocked"))
+        );
+        assert!(status.attention.iter().any(|s| s.contains("quota")));
+        assert!(
+            status.kernels["b/home"]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("secondary cannot boot")
+        );
+
+        let assert_alarm = |status: Status| {
+            assert!(
+                status
+                    .render_short()
+                    .contains("boot blocked (see Attention)")
+            );
+            assert!(
+                status
+                    .attention
+                    .iter()
+                    .any(|s| s.starts_with("b/home: boot candidate blocked"))
+            );
+        };
+        assert_alarm(report(&mut fake, Some("b/home")));
+        fake.pools.get_mut("b").unwrap().bootfs = Some("b/home".into());
+        assert_alarm(report(&mut fake, None));
+        fake.pools.get_mut("b").unwrap().bootfs = None;
+        let mark = crate::once::value(&fake.identity("b/home"));
+        fake.set("b/home", crate::once::PROPERTY, &mark);
+        assert_alarm(report(&mut fake, None));
+    }
+
+    #[test]
+    fn an_unfenced_secondary_keeps_its_boot_alarm() {
+        use crate::tree::Backend;
+
+        let mut fake = fixture();
+        mutual_home(&mut fake, true);
+        fake.set("b/home", "mountpoint", "/");
+        let state = fake.observe().unwrap();
+        let status = status_with(&state, vec!["b/home".into()], relationships(&state));
+        assert!(
+            status
+                .render_short()
+                .contains("boot blocked (see Attention)")
+        );
+        assert!(
+            status
+                .attention
+                .iter()
+                .any(|s| s.starts_with("b/home: boot candidate blocked")
+                    && s.contains("secondary is not fenced"))
+        );
     }
 
     #[test]

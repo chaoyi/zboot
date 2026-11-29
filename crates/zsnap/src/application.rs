@@ -419,6 +419,11 @@ fn retention_preview(
     proposed_capture: Option<&str>,
 ) -> Result<RetentionDeletePlan> {
     let plan = retention_plan(state, dataset, policy, keep, now, proposed_capture)?;
+    report_skips(&plan);
+    Ok(plan)
+}
+
+fn report_skips(plan: &RetentionDeletePlan) {
     for skip in plan.skipped() {
         eprintln!(
             "{}: skipped ({})",
@@ -426,7 +431,6 @@ fn retention_preview(
             zfs_tools::engine::escape_display(&skip.reason)
         );
     }
-    Ok(plan)
 }
 
 fn prune(
@@ -571,7 +575,15 @@ fn run(config: &Config, dry_run: bool) -> Result<()> {
                 .policies
                 .get(assignment)
                 .ok_or_else(|| anyhow!("unknown policy {assignment:?}"))?;
-            run_one(&dataset, assignment, policy, now, dry_run)
+            run_one(
+                &initial,
+                &dataset,
+                assignment,
+                policy,
+                now,
+                dry_run,
+                state::observe,
+            )
         })();
         if let Err(error) = result {
             failures += 1;
@@ -588,25 +600,20 @@ fn run(config: &Config, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_one(
+fn capture_due(
+    state: &NativeState,
     dataset: &str,
-    assignment: &str,
-    policy: &crate::Policy,
+    frequency: i64,
     now: DateTime<Utc>,
-    dry_run: bool,
-) -> Result<()> {
-    let before = state::observe()?;
-    if status::assignment(&before.dataset_properties, dataset)? != Some(assignment) {
-        bail!("policy assignment changed since discovery");
-    }
-    exact_scope(&before, &[dataset.to_owned()])?;
-    let observed_dataset = before
+) -> Result<bool> {
+    exact_scope(state, &[dataset.to_owned()])?;
+    let observed_dataset = state
         .inspection
         .datasets
         .iter()
         .find(|d| d.name == dataset)
         .ok_or_else(|| anyhow!("dataset was not observed"))?;
-    let newest = before
+    let newest = state
         .inspection
         .snapshots
         .as_ref()
@@ -616,9 +623,9 @@ fn run_one(
             owned_snap_time(&snapshot.name, dataset).map(|time| (snapshot, time))
         })
         .max_by_key(|(_, time)| *time);
-    let should_take = should_capture(
+    should_capture(
         newest.as_ref().map(|(_, time)| *time),
-        policy.frequency,
+        frequency,
         now,
         || {
             let snapshot = newest.unwrap().0;
@@ -627,43 +634,66 @@ fn run_one(
                     .referenced_new_bytes,
             )
         },
-    )?;
-    let proposed = should_take.then(|| snap_name(dataset, now));
-    let after = if should_take && !dry_run {
+    )
+}
+
+fn run_one(
+    initial: &NativeState,
+    dataset: &str,
+    assignment: &str,
+    policy: &crate::Policy,
+    now: DateTime<Utc>,
+    dry_run: bool,
+    mut observe: impl FnMut() -> Result<NativeState, zfs_tools::engine::Error>,
+) -> Result<()> {
+    // Discovery can rule work out, but cannot authorize a later effect.
+    // A change after a negative observation is picked up by a later run.
+    let due = capture_due(initial, dataset, policy.frequency, now)?;
+    if dry_run || !due {
+        let proposed = due.then(|| snap_name(dataset, now));
+        if let Some(name) = &proposed {
+            println!("DRY capture {}", zfs_tools::engine::escape_display(name));
+        }
+        let plan = retention_plan(
+            initial,
+            dataset,
+            assignment,
+            &policy.keep,
+            now,
+            proposed.as_deref(),
+        )?;
+        if dry_run || plan.plan().is_none() {
+            report_skips(&plan);
+            if let Some(plan) = plan.plan() {
+                for point in plan.points() {
+                    println!(
+                        "DRY prune {}",
+                        zfs_tools::engine::escape_display(&point.name)
+                    );
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // A keeper can disappear even if every deletion candidate still has
+    // the same identity and protection. Recompute eligibility and retention
+    // from fresh history before using the native effect paths.
+    let before = observe()?;
+    if status::assignment(&before.dataset_properties, dataset)? != Some(assignment) {
+        bail!("policy assignment changed since discovery");
+    }
+    let after = if capture_due(&before, dataset, policy.frequency, now)? {
         take(&[dataset.to_owned()], now)?;
-        state::observe()?
+        observe()?
     } else {
         before
     };
-    if let Some(name) = &proposed
-        && dry_run
-    {
-        println!("DRY capture {}", zfs_tools::engine::escape_display(name));
-    }
     if status::assignment(&after.dataset_properties, dataset)? != Some(assignment) {
         bail!("policy assignment changed before pruning");
     }
-    let plan = retention_preview(
-        &after,
-        dataset,
-        assignment,
-        &policy.keep,
-        now,
-        if dry_run { proposed.as_deref() } else { None },
-    )?;
-    if dry_run {
-        if let Some(plan) = plan.plan() {
-            for point in plan.points() {
-                println!(
-                    "DRY prune {}",
-                    zfs_tools::engine::escape_display(&point.name)
-                );
-            }
-        }
-    } else {
-        report_delete(delete::execute_retention_with(&plan, &mut NativeDelete)?)?;
-    }
-    Ok(())
+    let plan = retention_preview(&after, dataset, assignment, &policy.keep, now, None)?;
+    report_delete(delete::execute_retention_with(&plan, &mut NativeDelete)?)
 }
 
 /// The written-byte metric is a scheduling heuristic, not clean-head evidence.
@@ -803,6 +833,80 @@ mod tests {
             dataset_properties,
             pool_properties: Default::default(),
         }
+    }
+
+    #[test]
+    fn timer_skips_idle_inventories_and_replans_if_a_keeper_disappears() {
+        use zfs_tools::engine::native::NativeProperty;
+
+        let mut fresh = fixture();
+        let prop = |number: u64| NativeProperty {
+            value: number.to_string(),
+            source: "-".into(),
+        };
+        fresh
+            .pool_properties
+            .entry("tank".into())
+            .or_default()
+            .insert("guid".into(), prop(1));
+        for head in &fresh.inspection.datasets {
+            let props = fresh.dataset_properties.get_mut(&head.name).unwrap();
+            for (key, value) in [
+                ("guid", head.identity.guid.get()),
+                ("createtxg", head.identity.createtxg.get()),
+                ("objsetid", head.identity.objsetid.get()),
+            ] {
+                props.insert(key.into(), prop(value));
+            }
+        }
+        let dataset = "tank/data";
+        let now = crate::snap_time("tank/data@zsnap_2026-06-19-120030").unwrap();
+        let policy = crate::Policy {
+            frequency: 900,
+            keep: Keep {
+                last: Some(1),
+                ..Default::default()
+            },
+        };
+        for _ in 0..2 {
+            run_one(&fresh, dataset, "guard", &policy, now, false, || {
+                panic!("idle dataset performed a second full observation")
+            })
+            .unwrap();
+        }
+
+        // Discovery saw two owned points. Before effects, the newest is
+        // removed: deleting the previously eligible point would erase the
+        // dataset's only remaining policy snapshot.
+        let mut initial = fresh.clone();
+        let snapshots = initial.inspection.snapshots.as_mut().unwrap();
+        let manual = snapshots
+            .iter_mut()
+            .find(|s| s.name.ends_with("@manual"))
+            .unwrap();
+        manual.name = "tank/data@zsnap_2026-06-19-120020".into();
+        assert_eq!(
+            retention_plan(&initial, dataset, "guard", &policy.keep, now, None)
+                .unwrap()
+                .plan()
+                .unwrap()
+                .points()
+                .len(),
+            1
+        );
+        fresh
+            .inspection
+            .snapshots
+            .as_mut()
+            .unwrap()
+            .retain(|s| !s.name.ends_with("@manual"));
+        let mut reads = 0;
+        run_one(&initial, dataset, "guard", &policy, now, false, || {
+            reads += 1;
+            Ok(fresh.clone())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
     }
 
     #[test]

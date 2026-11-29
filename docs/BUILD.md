@@ -93,6 +93,21 @@ imported pool, and lists them: finish or abandon them with the installed
 zboot first. With no `zfs` command, or no module loaded, it lets the install
 proceed.
 
+`Replaces: zctl, zsnap, zboot-probe-signatures` covers the earlier shape of
+four separate packages, at the versions the services guest carries: `zboot`
+`0.0.0+r96.g63ccb95`, `zsnap` and `zctl` `0.0.0+r95.g065cf7a`, and
+`zboot-probe-signatures` `0.0.0+r82.g4d4fc56`. dpkg ranks each below every
+`0.4` version, so moving to this package is an ordinary upgrade. This package
+ships `/usr/bin/zsnap` and `/usr/sbin/zboot-probe-signatures`; without the
+field dpkg refuses to overwrite them and rolls the install back. With it,
+`zsnap` and `zboot-probe-signatures` disappear once this package owns all
+their files. This package has no `zctl` executable, so `zctl` stays
+installed until its consumer retires it. There is no `Conflicts` or
+`Breaks`: those names get no new versions, so a versioned relation would
+guard nothing, and a `Conflicts` would remove `zctl` during this install,
+ahead of its own retirement step. Drop the field once no host carries those
+packages; the services guest is the last.
+
 `SOURCE_DATE_EPOCH` is the snapshot time, and the initramfs is a sorted cpio
 with zeroed times. Nothing is signed: not the UKI, not the DKMS modules.
 Firmware must allow an unsigned loader.

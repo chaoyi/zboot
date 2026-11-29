@@ -1,6 +1,8 @@
 # MAINTENANCE-NATIVE: `zboot chroot` gives a private writable maintenance
 # chroot of the selected BE (child status propagated, no leaked mounts, a
 # temporary pool cache and private /run), and refuses a paired secondary.
+# With the secondary's pool exported, the working copy is snapshotted and
+# forked, and the fork is a boot candidate; the next sync runs.
 MP=/mnt/zfs-e2e/maintenance
 CHILD='test -r /proc/self/mountinfo && test -d /sys/class/block && test -c /dev/null && test -d /dev/pts || exit 90; printf MAINTENANCE-WRITE > /maintenance-token; printf TEMPORARY-CACHE > /etc/zfs/zpool.cache; printf PRIVATE-RUN > /run/maintenance-token; exit 7'
 
@@ -37,4 +39,17 @@ stage_1() {
     step secondary-ran busybox test -e /mnt/zfs-e2e/secondary/secondary-command-ran
     must secondary-root ls -a /mnt/zfs-e2e/secondary
     must umount-secondary umount /mnt/zfs-e2e/secondary
+
+    # The secondary's pool exported: the working copy is snapshotted and
+    # forked from that snapshot; the fork, which is not paired, is a boot
+    # candidate and the working copy is not. The next sync runs with the
+    # fork in place.
+    must export-copy zpool export e2eb
+    must snapshot-away zboot snapshot e2ea/maintenance@away --json
+    must fork-away-preview zboot fork e2ea/maintenance@away e2ea/away --dry-run --json
+    must fork-away zboot fork e2ea/maintenance@away e2ea/away --json
+    must status-away zboot status --json
+    must import-copy zpool import -N -o cachefile=none -d /dev e2eb
+    must sync-away zboot sync e2ea/maintenance --json
+    observe away-after
 }

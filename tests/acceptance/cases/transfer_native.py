@@ -1,4 +1,5 @@
-"""zboot sync into an existing copy: refused unpaired; then push, then read-only pull."""
+"""zboot sync into an existing copy: refused unpaired; then push; a snapshot
+with the copy's pool exported, sent by the next sync; then read-only pull."""
 from host.case import Boot
 from host.lifecycle import (envelope, identity, no_operation, placement, prop, refused, snapshots, source,
                             unchanged)
@@ -63,6 +64,27 @@ def verdict(ev, check):
     check.equal([(e['source'], e['destination']) for e in entries], [(SOURCE, COPY)], 'sync --all covers the pair')
     check.equal([(e.get('result') or {}).get('unmirrored') for e in entries], [[SOURCE + '/extra']],
                 'sync --all names the child as not mirrored')
+
+    # The copy's pool exported: the working copy is still snapshotted, the
+    # dry run and the run each saying once on stderr that the peer was not
+    # seen, and the next sync, with the pool imported again, sends it.
+    note = (f'zboot: the peer {COPY} of {SOURCE} was not seen: its pool is not imported, '
+            'so the pair was not checked; the snapshot is of this side only.')
+    preview = envelope(check, s.step('snapshot-away-preview'), 'preview', 'snapshot dry run without the peer',
+                       token=False)
+    check.equal([(group.get('scope') or {}).get('peers_not_seen') for group in preview.get('result', [])],
+                [[{'working_copy': SOURCE, 'peer': COPY}]], 'the dry run names the peer it did not see')
+    envelope(check, s.step('snapshot-away'), 'applied', 'snapshot without the peer')
+    for name in ('snapshot-away-preview', 'snapshot-away'):
+        check.equal(s.step(name).err.splitlines().count(note), 1, f'{name}: says once that the peer was not seen')
+    envelope(check, s.step('sync-away'), 'applied', 'sync after the copy came back')
+    away = s.observe('away-after')
+    check.equal((away.datasets.get(COPY + '@away') or {}).get('guid'),
+                (away.datasets.get(SOURCE + '@away') or {}).get('guid'),
+                'the snapshot taken without the peer reached the copy with the next sync')
+    check(SOURCE + '@away' in away.datasets, 'the snapshot was taken on the working copy')
+    mirrored(check, away, 'after the copy came back')
+    no_operation(check, away, 'after the copy came back')
 
     envelope(check, s.step('pull'), 'applied', 'sync (read-only source)')
     before, after = s.observe('pull-before'), s.observe('pull-after')

@@ -113,7 +113,9 @@ and refuses a tree or pool that changed between its queries.
   point of the next incremental transfer. Foreign holds are honoured.
 - A peer that is gone (pool not imported, dataset absent, or no longer naming
   this side) strands its survivor until the operator says so, by a typed
-  `unpair` or `primary` on the survivor.
+  `unpair` or `primary` on the survivor. The exceptions are `snapshot` and
+  `fork` of a working copy whose peer's pool is not imported
+  ([Pairs](#pairs)).
 
 ## Command line
 
@@ -373,6 +375,89 @@ under that record.
   the fence's. The field is omitted when absent, so a
   filesystem's record and every earlier record are unchanged; a build without
   the field refuses a record that carries it.
+- **A working copy is snapshotted without its peer.** `snapshot` admits each
+  dataset it takes as unpaired or as a working copy, writable. For a pair
+  member, this side is checked:
+  - its `zboot:pair` record is local on the leaf, or inherited from it,
+    names that incarnation of the leaf, and is the same all the way down;
+  - no member or ancestor carries an unfinished operation's mark or a key
+    this build does not read;
+  - the record names it the working copy.
+
+  With the peer seen, the peer is checked too: present at its recorded
+  incarnation, holding the mirror record, with no unfinished mark, and
+  fenced. Those checks are what `sync`, `primary` and `unpair` need before
+  they write the pair. A snapshot only adds a point to the working copy, and
+  changes nothing they rely on.
+
+  So when the peer's pool is not imported, under its name or under its GUID,
+  `snapshot` and its dry run judge the working copy on this side alone. They
+  say on stderr that the peer's pool is not imported, so the pair was not
+  checked; the JSON preview lists it as `peers_not_seen`. If the pair still
+  stands once that pool is imported, the next `sync` sends the snapshot like
+  any other snapshot since the anchor.
+
+  This side must also show no pair verb under way. Its pool holds no
+  operation record: `pair` and `sync` record on the working copy's pool, and
+  `unpair` on the pool of the dataset it names. The working copy holds no
+  local `zboot:placement`: `primary` saves one on the departing working copy
+  before fencing it, and clears the activated side's before it finishes.
+
+  *Why no further:* a peer whose pool is imported but that is missing,
+  replaced or no longer mirrors is a pair that needs the operator, so
+  `snapshot` refuses it as before. `fork` follows the same rule (next
+  item); zsnap and every other verb still need the peer.
+
+  *What this side cannot see:* an `unpair` or a takeover run from the peer's
+  side, whether it finished there or stopped with its record on the peer's
+  pool. A snapshot here harms neither. Once the peer is back, the records no
+  longer mirror, so the pair verbs refuse until that operation is resumed or
+  the pair is ended. So the stderr line says only that the pair was not
+  checked, and promises no `sync`.
+- **A working copy is forked from a snapshot without its peer.** `fork
+  ROOT@SNAP NAME` checks, before any effect:
+  - the source is a boot environment (one filesystem with `mountpoint=/` and
+    no children). It is unpaired, or a working copy that `primary` has not
+    fenced. It is admitted as the Menu admits a root: not the pair's copy,
+    and its tree passes the ownership and management checks;
+  - the snapshot exists and is not marked for deferred destruction;
+  - the destination is in the same pool, under an unpaired parent with no
+    staging mark, outside every boot environment, and not taken.
+
+  Only the role check protects the pair's copy. A fenced copy receives every
+  sync, and a clone of its snapshots would stop that sync or be lost with
+  them, so `fork` refuses it. The peer half of the ownership check (the peer
+  present, mirroring, fenced) protects nothing a fork touches. The clone is
+  on the working copy's pool and pins one of its snapshots, and `sync`
+  already allows that: a clone of the working copy's snapshots stays on the
+  sending side.
+
+  So when the peer's pool is not imported, `fork` of an existing snapshot
+  judges the working copy on this side alone, under the same conditions as
+  `snapshot`. The dry run and the fork say on stderr that the peer's pool is
+  not imported, so the pair was not checked, and the JSON preview carries
+  `peer_not_seen`. The fork carries no pair record, because its parent is
+  unpaired. So the Menu boots it with the peer away, through `--boot` or by
+  choosing it, and `default NAME` takes it; the paired working copy still
+  needs its peer to boot. After a Change gone wrong with the copy's disk
+  away, this is the way back: the snapshot, a fork of it, the fork booted.
+
+  Fork's own capture (`fork NAME` without a snapshot) normally snapshots
+  after recording its operation on the working copy's pool, and this side's
+  evidence would read that record as a verb under way. So with the peer's
+  pool not imported, `fork NAME` takes its snapshot first, as `snapshot`
+  takes it and under the same conditions, then forks that existing
+  snapshot under its own record: the two steps an operator would type. A
+  crash between them leaves the snapshot and no operation; `fork` runs
+  again, or forks that snapshot by name. With the peer present the capture
+  stays under the fork's record.
+
+  *The pair afterwards:* such a fork is an ordinary fork of the working
+  copy. Once the peer's pool is back, `sync` sends the snapshot, if the pair
+  still stands, and keeps the clone's origin; `unpair` does not look at
+  clones. `primary` between two present sides refuses a clone-connected
+  tree, as for any fork. It runs once the fork is dropped, or once the pair
+  is ended before the fork is promoted. No new refusal or mark is needed.
 - **One host's disks.** `pair` refuses pools whose labels record different
   hostids, before any import or record.
 - **Pending deletions are reviewed.** A snapshot only on the copy and older
@@ -573,11 +658,14 @@ composer appends exactly one `spl.spl_hostid` with the adopted hostid, and none
 when there is none. The kernel and initrd are staged and hashed in RAM before
 the BE is unmounted; a failed unmount or export stops the handoff.
 
-**Hazards.** A hibernation signature blocks writable actions until it is
-resolved. The countdown also stays off when an unexamined LUKS, LVM, RAID or
-filesystem location could hide a swap image, or when a member is outside local
-NVMe/SATA storage under an adopted hostid. The menu prints `Automatic boot is
-off: REASON` once per reason.
+**Hazards.** A hibernation image is libblkid's `swsuspend`: a swap header
+whose signature a hibernating kernel rewrote. Only that is evidence; a
+filesystem that could hold a swapfile and a volume the menu cannot open are
+not. A `swsuspend` counts wherever it is, a whole disk that carries a
+partition table included. An image blocks hostid adoption, every writable
+action and the countdown until it is resolved. The countdown also stays off
+when a member is outside local NVMe/SATA storage under an adopted hostid.
+The menu prints `Automatic boot is off: REASON` once per reason.
 
 ### One-time boots
 
@@ -623,6 +711,144 @@ after deletion starts uses resumable operation state. Acceptance requires
 separate boots covering countdown and pause, return to the original default,
 all three cleanup choices, a failed launch, and interruption between fork
 and snapshot removal.
+
+### Trial boots of a pair's fenced copy (design, not shipped)
+
+The aim is to learn that a pair's fenced copy boots without running
+`primary`. Today `fork` refuses a fenced copy, because a clone of its
+snapshots stops every sync into it, and the menu does not list the copy. A
+role switch is therefore the only way to find out whether the other disk
+boots.
+
+**Shape.** `fork COPY@SNAP DEST --boot`, where COPY is a pair's fenced copy,
+makes a trial instead of refusing. SNAP defaults to the pair's newest common
+snapshot. The trial is an ordinary fork in the copy's pool: the same staging,
+operation record, placement (`mountpoint=/`, `canmount=noauto`) and saved
+kernel arguments, armed for one launch through `zboot:once`. A local
+`zboot:trial` mark binds the pair id, the copy's dataset GUID and the origin
+snapshot's GUID. Nothing on the copy itself changes: it gets no property, no
+hold and no snapshot. The clone takes no `readonly` from its origin, because
+a clone inherits from its parent, not from its origin. *Why a clone rather
+than booting the copy:* importing the copy writable to boot it would change
+it after its last snapshot, so the next sync would refuse it until it was
+rolled back. The copy would also have to be unfenced and fenced again. A
+clone leaves the copy byte for byte as the last sync left it.
+
+**What it pins.** OpenZFS will not destroy a snapshot that has a clone, so
+the origin snapshot stays on the copy until the trial is dropped. The copy's
+data is held at that snapshot, because every sync into a copy that has a
+clone already refuses. This is the cost of a trial: for as long as it exists,
+the working copy's changes are not backed up. Nothing on the working copy is
+pinned.
+
+**What it blocks.**
+- `sync` into the copy refuses, as it does today. The message names
+  `zboot drop TRIAL` instead of only "drop them first". `sync --all` gives
+  the pair's failure and goes on with the other pairs.
+- `primary` between two present sides refuses, as for any clone-connected
+  tree today, and names the same `drop`.
+- A takeover (`primary COPY` when the peer's pool is not imported, the peer
+  is gone or it has been replaced) is not blocked. The takeover path already
+  skips the clone check, and that must stay true and be tested. *Why:* if the
+  working disk dies, the copy is the only copy of the data. A trial must never
+  stand between the operator and it, and a takeover changes nothing the trial
+  depends on.
+- `default TRIAL` refuses; a trial boots only through a one-time request.
+  *Why:* a trial as the persistent default would keep the backup frozen and
+  boot a disposable root every time. `pair` with a trial as a member and
+  `fork` of a trial also refuse, so that dropping it never waits on a second
+  clone.
+
+**How it is removed.** `zboot drop TRIAL` first checks again the mark, the
+GUIDs it binds, the origin and that the trial has no children or clones of
+its own. It then destroys the trial, and nothing on the copy. The next sync
+runs normally. If the working copy has meanwhile pruned the origin snapshot,
+that snapshot is then a pending deletion on the copy and is reviewed as
+usual. A crash during the drop resumes through the copy pool's operation
+record, as `drop` does today. A failed or cancelled fork leaves no trial
+mark on anything the menu would boot: the trial is published only once it is
+complete.
+
+**What the menu shows.** It lists the trial like any boot environment,
+marked `[trial of COPY, sync stopped]`, and `[once]` while armed. The
+countdown starts a trial only through its one-time request, and only while
+both sides of its pair are imported. After a launch has been attempted, each
+menu startup prints one line until the trial is dropped: `Trial TRIAL of
+COPY: COPY has had no sync since SNAP; zboot drop TRIAL ends it.` The
+countdown to the persistent default still runs. *Why not stop at the prompt
+as the general trial design does:* an unattended reboot after a trial would
+then leave the host down, which is the failure fixed for the hibernation
+check. A timeout never drops anything.
+
+**If the working disk dies while a trial exists.**
+- The persistent default was on the lost pool, so it no longer exists. A
+  one-time request for the trial no longer qualifies, because its pair is no
+  longer whole. The countdown is off, and the menu prints `Automatic boot is
+  off: the working copy of COPY is missing; zboot primary COPY makes it the
+  working copy.`
+- `primary COPY` takes over with the trial still in place. The copy becomes
+  a standalone working copy holding the data of its last sync, which is the
+  trial's origin. The trial stays a clone of it, still marked, still not
+  eligible as a persistent default, and `drop` removes it. A working copy may
+  carry clones, so a later `pair` with a new disk is not blocked by it.
+- Whatever the trial wrote to its own root is on the copy's disk and
+  survives. Whatever it wrote to the working pool's data died with that
+  disk, like any write there.
+
+**What a trial does and does not prove.** A trial OS is a full copy of the
+working OS. It imports the working pool writable, mounts its `canmount=on`
+data leaves read-write and runs its timers. The data copies on the fenced
+side are `canmount=noauto` and read-only, so they are not mounted. A trial
+therefore proves that the copy's root, kernel and initramfs boot under this
+host's identity. It does not prove that the copy's data leaves serve the
+system; only a takeover or `primary` does. Its `sync --all` fails for the
+boot environment pair and goes on with the data pairs.
+
+**Encrypted copies.** A clone shares its origin's encryption root, and
+OpenZFS refuses to rename such a clone under a parent with another encryption
+root (`dsl_dir_rename_crypt_check`, `EACCES`). A copy made by a raw receive
+is its own encryption root, so its clone cannot be published in `POOL/ROOT`.
+`fork` already refuses that case when it plans, and a trial would inherit the
+refusal.
+
+**Why it is not shipped.** It is not small. It needs:
+- the mark and its fork admission
+- the menu's marker, eligibility and notice
+- refusals in `default`, `pair` and `fork`
+- the `drop` named in two existing messages
+- a test that a takeover is never blocked
+- acceptance cases: a QEMU pair with a trial booted once, `sync` and
+  `primary` refused, a drop followed by a sync that runs, and the working
+  disk removed with a trial present, where the countdown is off and the
+  takeover succeeds
+
+Open questions:
+1. Should a sync go on during a trial, with the origin snapshot kept, as the
+   working copy already keeps a snapshot one of its clones depends on? An
+   incremental receive does not touch that snapshot, so the backup would stay
+   current. It would also loosen the rule that a receiving copy has no
+   clones, which `pair`, `sync` and `status` share. That is a safety-relevant
+   change and needs its own review.
+2. What may a trial OS write outside its own root? It writes the working
+   pool's data, and it could reach the ESP through package hooks, EFI
+   variables and scripts that run `zboot default`. Should the handoff tell
+   the trial OS that it is a trial, so that its zboot refuses writable verbs?
+3. Encrypted copies: keep the refusal, or place the trial elsewhere? A trial
+   below the copy would be a child of a leaf, which pairs forbid.
+4. After a takeover, should the trial mark be cleared, and by which
+   operation, so that the trial becomes an ordinary fork the operator may
+   keep?
+5. Should the menu have its own action for this, or is the shell's
+   `zboot fork COPY@SNAP DEST --boot` enough?
+6. A trial always boots through a one-time request, and consuming one is
+   the one place the menu itself reopens a pool writable on the automatic
+   path (`boot_support/once.rs`, before the handoff). That write is guarded
+   only against a hibernation image the menu can see: one in a swapfile or
+   inside an encrypted or LVM volume it has not opened does not stop it.
+   The countdown starting trials through their one-time request would make
+   that unattended write routine rather than rare. Should an automatic
+   consumption need an attended boot when a place that could hide an image
+   is present, or is the risk accepted as for any direct boot?
 
 ## Menu discovery
 
@@ -1075,6 +1301,9 @@ no open operation; no persistent writer epoch enforces this across builds.
   for review, as it does older ones.
 - Implement and verify the temporary trial described
   in the menu design above.
+- zsnap's scheduled snapshots of a working copy still need the peer's pool
+  imported. Whether they should follow the rule for `snapshot` and `fork`
+  ([Pairs](#pairs)) is open.
 - Not designed yet: non-Debian roots (kernel naming, `root=zfs:`, one QEMU case on a
   dracut root); reading boot environments without importing (`zdb -e`); signed
   UKIs under Secure Boot, where a key file on the ESP would need the same

@@ -105,6 +105,27 @@ pub(crate) fn eprint(args: std::fmt::Arguments, newline: bool) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PHASES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One indented line as a long verb begins a phase, so a console shows what
+/// minutes of native work are doing. On standard error, which leaves a
+/// `--json` result alone, and never led by `zboot:` or `menu:`, which name
+/// a failure. Test builds also record it for the verb's own tests.
+pub(crate) fn phase(args: std::fmt::Arguments) {
+    #[cfg(test)]
+    PHASES.with(|phases| phases.borrow_mut().push(args.to_string()));
+    eprint(format_args!("  {args}"), true);
+}
+
+/// The phase lines this test thread has printed since the last call.
+#[cfg(test)]
+pub(crate) fn take_phases() -> Vec<String> {
+    PHASES.with(|phases| std::mem::take(&mut *phases.borrow_mut()))
+}
+
 /// Name the user-supplied `path` in an error about it, keeping its kind, so a
 /// missing file reads `--key /x.pub: No such file or directory (os error 2)`.
 pub(crate) fn naming(what: &str, path: &std::path::Path) -> impl FnOnce(io::Error) -> io::Error {
@@ -128,6 +149,11 @@ macro_rules! println {
 macro_rules! eprintln {
     () => { $crate::output::eprint(format_args!(""), true) };
     ($($arg:tt)*) => { $crate::output::eprint(format_args!($($arg)*), true) };
+}
+
+/// See [`phase`].
+macro_rules! phase {
+    ($($arg:tt)*) => { $crate::output::phase(format_args!($($arg)*)) };
 }
 
 #[cfg(test)]

@@ -325,6 +325,14 @@ impl Writable {
         self.pools.is_empty()
     }
 
+    /// The pools this access reopened (or began to), by name.
+    pub fn names(&self) -> Vec<String> {
+        self.pools
+            .iter()
+            .map(|(binding, _)| binding.name.clone())
+            .collect()
+    }
+
     fn backend(&mut self) -> &mut dyn Backend {
         self.backend
             .get_or_insert_with(|| Box::new(NativeBackend))

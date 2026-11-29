@@ -217,12 +217,60 @@ pub(crate) fn ownership_ignoring_unfinished(
     )
 }
 
+/// [`ownership`] for `zboot fork`: a working copy
+/// whose peer's pool is not imported is admitted on its own side's evidence,
+/// as `snapshot` admits it ([`admit_without_peer`]), with `false` for "the
+/// peer was not seen". Every other case is as for [`ownership`].
+pub fn ownership_allowing_absent_peer(
+    state: &NativeState,
+    name: &str,
+) -> Result<(Ownership, bool), Error> {
+    ownership_seen(
+        &state.inspection.datasets,
+        &state.dataset_properties,
+        name,
+        false,
+        PeerAway::AdmitWorkingCopy,
+    )
+}
+
+/// What admission makes of a pair whose peer's pool is not imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerAway {
+    /// The pair cannot be validated, so nothing is admitted.
+    Refuse,
+    /// A working copy is judged on its own side ([`admit_without_peer`]).
+    /// Only `zboot snapshot` and `zboot fork` ask for this (a fork takes its
+    /// own capture first, before its record): each adds to the working
+    /// copy's pool and changes nothing the pair relies on.
+    AdmitWorkingCopy,
+}
+
 fn ownership_in(
     datasets: &[Dataset],
     dataset_properties: &PropertyInventory,
     name: &str,
     ignore_unfinished: bool,
 ) -> Result<Ownership, Error> {
+    ownership_seen(
+        datasets,
+        dataset_properties,
+        name,
+        ignore_unfinished,
+        PeerAway::Refuse,
+    )
+    .map(|(ownership, _)| ownership)
+}
+
+/// [`ownership_in`], and whether the peer was seen: `false` only for a
+/// working copy admitted under [`PeerAway::AdmitWorkingCopy`].
+fn ownership_seen(
+    datasets: &[Dataset],
+    dataset_properties: &PropertyInventory,
+    name: &str,
+    ignore_unfinished: bool,
+    away: PeerAway,
+) -> Result<(Ownership, bool), Error> {
     let mut pair: Option<PairRecord> = None;
     let mut path = Some(name);
     while let Some(current) = path {
@@ -261,7 +309,7 @@ fn ownership_in(
         path = current.rsplit_once('/').map(|(parent, _)| parent);
     }
     let Some(record) = pair else {
-        return Ok(Ownership::Unpaired);
+        return Ok((Ownership::Unpaired, true));
     };
     let mut current = name;
     loop {
@@ -285,15 +333,16 @@ fn ownership_in(
             .map(|(parent, _)| parent)
             .ok_or_else(|| refuse("pair owner is not an ancestor"))?;
     }
-    let peer = datasets
-        .iter()
-        .find(|d| d.name == record.peer.name)
-        .ok_or_else(|| {
-            refuse(format!(
-                "peer unavailable for ownership validation: {}",
-                record.peer.name
-            ))
-        })?;
+    let Some(peer) = datasets.iter().find(|d| d.name == record.peer.name) else {
+        if away == PeerAway::AdmitWorkingCopy && pool_away(datasets, &record.peer) {
+            admit_without_peer(datasets, dataset_properties, name, &record)?;
+            return Ok((Ownership::Primary { record }, false));
+        }
+        return Err(refuse(format!(
+            "peer unavailable for ownership validation: {}",
+            record.peer.name
+        )));
+    };
     if peer.identity != record.peer.identity {
         return Err(refuse("peer incarnation changed"));
     }
@@ -334,10 +383,73 @@ fn ownership_in(
             return Err(refuse("overlapping secondary management scope"));
         }
     }
-    Ok(match record.role {
-        Role::Primary => Ownership::Primary { record },
-        Role::Secondary => Ownership::Secondary { record },
+    Ok((
+        match record.role {
+            Role::Primary => Ownership::Primary { record },
+            Role::Secondary => Ownership::Secondary { record },
+        },
+        true,
+    ))
+}
+
+/// Whether the pool `peer` is on is not imported: no dataset is observed
+/// under its pool's name, nor in a pool with its pool GUID (that pool
+/// imported under another name). The inventory must be complete.
+fn pool_away(datasets: &[Dataset], peer: &Endpoint) -> bool {
+    let pool = crate::engine::pool_of(&peer.name);
+    !datasets.iter().any(|d| {
+        crate::engine::pool_of(&d.name) == pool || d.identity.pool_guid == peer.identity.pool_guid
     })
+}
+
+/// Admit `name`, a member of `record`'s pair, while its peer's pool is not
+/// imported, on what this side shows. `ownership_seen` has already checked
+/// this side's record, its owner's incarnation and its inheritance; what the
+/// peer would add is its own record, incarnation and fence, which matter to
+/// a verb that writes the pair, not to a snapshot of its working copy. This
+/// side must also show that no pair verb is under way here:
+/// - its record names it the working copy: a fenced copy follows its working
+///   copy and is never snapshotted or forked on its own (`snapshot` also
+///   refuses it as read-only);
+/// - its pool records no operation: `pair` and `sync` record on the working
+///   copy's pool, and `unpair` on the pool of the dataset it names;
+/// - it keeps no local `zboot:placement`: `primary` saves one on the
+///   departing working copy before fencing it, and retires the activated
+///   side's before it finishes.
+fn admit_without_peer(
+    datasets: &[Dataset],
+    dataset_properties: &PropertyInventory,
+    name: &str,
+    record: &PairRecord,
+) -> Result<(), Error> {
+    let peer = &record.peer.name;
+    if record.role != Role::Primary {
+        return Err(Error::Refused(format!(
+            "{name} is the copy a pair keeps of {peer}, which is not imported: only a \
+             working copy is snapshotted or forked without its peer"
+        )));
+    }
+    let pool = crate::engine::pool_of(name);
+    if bound_properties_in(datasets, dataset_properties, pool)?.contains_key(OPERATION_PROPERTY) {
+        return Err(Error::Refused(format!(
+            "pool {pool} records an unfinished operation, and {name}'s peer {peer} is not \
+             imported to show whether it is a pair verb: `zboot status` names it, to resume or \
+             abandon with {peer}'s pool imported"
+        )));
+    }
+    for holder in [record.endpoint.name.as_str(), name] {
+        if bound_properties_in(datasets, dataset_properties, holder)?
+            .get(PLACEMENT_PROPERTY)
+            .is_some_and(|property| property.source == "local")
+        {
+            return Err(Error::Refused(format!(
+                "{holder} keeps a saved placement ({PLACEMENT_PROPERTY}) of a `zboot primary` \
+                 under way, and its peer {peer} is not imported: `zboot status` names the \
+                 operation, to resume or abandon with {peer}'s pool imported"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Datasets other than `name` whose own local pair record names `name` as
@@ -363,17 +475,27 @@ pub(crate) fn peer_references(state: &NativeState, name: &str) -> Vec<String> {
 
 #[cfg(test)]
 fn admit_working(state: &NativeState, name: &str) -> Result<(), Error> {
-    admit_working_parts(&state.inspection.datasets, &state.dataset_properties, name)
+    admit_working_parts(
+        &state.inspection.datasets,
+        &state.dataset_properties,
+        name,
+        PeerAway::Refuse,
+    )
+    .map(drop)
 }
 
+/// Admit `name` as an unpaired tree or a pair's working copy. The record is
+/// returned when the working copy was admitted without its peer.
 pub(crate) fn admit_working_parts(
     datasets: &[Dataset],
     dataset_properties: &PropertyInventory,
     name: &str,
-) -> Result<(), Error> {
-    match ownership_in(datasets, dataset_properties, name, false)? {
-        Ownership::Unpaired | Ownership::Primary { .. } => Ok(()),
-        Ownership::Secondary { .. } => Err(refuse(format!(
+    away: PeerAway,
+) -> Result<Option<PairRecord>, Error> {
+    match ownership_seen(datasets, dataset_properties, name, false, away)? {
+        (Ownership::Unpaired, _) => Ok(None),
+        (Ownership::Primary { record }, seen) => Ok((!seen).then_some(record)),
+        (Ownership::Secondary { .. }, _) => Err(refuse(format!(
             "secondary cannot capture, retain or receive writable maintenance: {name}"
         ))),
     }
@@ -749,6 +871,288 @@ mod tests {
             );
             assert!(admit_working(&state, name).is_err(), "{name}");
         }
+    }
+    /// `paired()` with the peer `tank2/peer` on a pool that is not imported.
+    fn paired_away() -> (NativeState, PairRecord) {
+        let (mut state, mut record) = paired();
+        state.inspection.datasets.retain(|d| d.name != "tank/peer");
+        state.dataset_properties.remove("tank/peer");
+        record.peer.name = "tank2/peer".into();
+        record.peer.identity.pool_guid = crate::engine::Guid::new(200);
+        republish(&mut state, &record);
+        (state, record)
+    }
+    fn republish(state: &mut NativeState, record: &PairRecord) {
+        for (name, source) in [
+            ("tank/data", "local"),
+            ("tank/data/child", "inherited from tank/data"),
+        ] {
+            state
+                .dataset_properties
+                .get_mut(name)
+                .unwrap()
+                .insert(PAIR_PROPERTY.into(), prop(record.encode().unwrap(), source));
+        }
+    }
+    fn snapshot_scope(
+        state: &NativeState,
+    ) -> Result<crate::engine::operation::SnapshotScope, Error> {
+        crate::engine::operation::SnapshotScope::plan_allowing_absent_peers(
+            &state.inspection,
+            &state.dataset_properties,
+            &state.pool_properties,
+            &["tank/data".into()],
+        )
+    }
+    #[test]
+    fn a_working_copy_whose_peer_pool_is_not_imported_is_snapshotted_on_its_own_side() {
+        use crate::engine::operation::{PeerNotSeen, SnapshotScope};
+        let (state, _) = paired_away();
+        let scope = snapshot_scope(&state).unwrap();
+        assert_eq!(scope.datasets().len(), 2);
+        assert_eq!(
+            scope.peers_not_seen(),
+            [PeerNotSeen {
+                working_copy: "tank/data".into(),
+                peer: "tank2/peer".into(),
+            }]
+        );
+        scope
+            .revalidate(
+                &state.inspection,
+                &state.dataset_properties,
+                &state.pool_properties,
+            )
+            .unwrap();
+        // The pair itself, and every other admission, still needs the peer.
+        assert!(
+            ownership(&state, "tank/data")
+                .unwrap_err()
+                .to_string()
+                .contains("peer unavailable for ownership validation: tank2/peer")
+        );
+        assert!(admit_working(&state, "tank/data/child").is_err());
+        for exact in [false, true] {
+            let plan = if exact {
+                SnapshotScope::plan_exact
+            } else {
+                SnapshotScope::plan
+            };
+            assert!(
+                plan(
+                    &state.inspection,
+                    &state.dataset_properties,
+                    &state.pool_properties,
+                    &["tank/data".into()],
+                )
+                .is_err()
+            );
+        }
+        // With the peer here, the pair is validated whole and nothing is noted.
+        let (state, _) = paired();
+        assert!(snapshot_scope(&state).unwrap().peers_not_seen().is_empty());
+    }
+    #[test]
+    fn without_its_peer_a_copy_or_a_pair_verb_under_way_here_still_refuses() {
+        let refusal = |state: &NativeState| snapshot_scope(state).unwrap_err().to_string();
+        // This side is the pair's copy: fenced, it is refused as read-only;
+        // unfenced, its record still names it the copy.
+        let (mut state, mut record) = paired_away();
+        record.role = Role::Secondary;
+        republish(&mut state, &record);
+        let message = refusal(&state);
+        assert!(
+            message.contains("tank/data is the copy a pair keeps of tank2/peer"),
+            "{message}"
+        );
+        for dataset in &mut state.inspection.datasets {
+            dataset.readonly |= dataset.name.starts_with("tank/data");
+        }
+        assert!(refusal(&state).contains("tank/data is read-only"));
+        // An operation recorded on this side's pool.
+        let (mut state, _) = paired_away();
+        for (name, source) in [
+            ("tank", "local"),
+            ("tank/data", "inherited from tank"),
+            ("tank/data/child", "inherited from tank"),
+        ] {
+            state
+                .dataset_properties
+                .get_mut(name)
+                .unwrap()
+                .insert(OPERATION_PROPERTY.into(), prop("{}", source));
+        }
+        let message = refusal(&state);
+        assert!(
+            message.contains("pool tank records an unfinished operation")
+                && message.contains("tank2/peer"),
+            "{message}"
+        );
+        // A placement a `primary` saved before fencing this side.
+        let (mut state, _) = paired_away();
+        let data = state
+            .inspection
+            .datasets
+            .iter()
+            .find(|d| d.name == "tank/data")
+            .unwrap();
+        let placement = Placement::from_dataset(data).encode().unwrap();
+        state
+            .dataset_properties
+            .get_mut("tank/data")
+            .unwrap()
+            .insert(PLACEMENT_PROPERTY.into(), prop(placement, "local"));
+        let message = refusal(&state);
+        assert!(
+            message.contains("tank/data keeps a saved placement"),
+            "{message}"
+        );
+        // One on a member under the pair's root refuses alike.
+        let (mut state, _) = paired_away();
+        let child = state
+            .inspection
+            .datasets
+            .iter()
+            .find(|d| d.name == "tank/data/child")
+            .unwrap();
+        let placement = Placement::from_dataset(child).encode().unwrap();
+        state
+            .dataset_properties
+            .get_mut("tank/data/child")
+            .unwrap()
+            .insert(PLACEMENT_PROPERTY.into(), prop(placement, "local"));
+        let message = refusal(&state);
+        assert!(
+            message.contains("tank/data/child keeps a saved placement"),
+            "{message}"
+        );
+        // An unfinished operation's mark on this side refuses as before.
+        let (mut state, _) = paired_away();
+        state
+            .dataset_properties
+            .get_mut("tank/data/child")
+            .unwrap()
+            .insert(STAGING_PROPERTY.into(), prop("staging-id", "local"));
+        assert!(refusal(&state).contains("unfinished operation or staging"));
+        // A peer whose pool is imported is missing, not away: still refused.
+        let (mut state, _) = paired();
+        state.inspection.datasets.retain(|d| d.name != "tank/peer");
+        state.dataset_properties.remove("tank/peer");
+        assert!(refusal(&state).contains("peer unavailable for ownership validation: tank/peer"));
+        // So is a peer whose pool is imported under another name.
+        let (mut state, mut record) = paired_away();
+        record.peer.identity.pool_guid = crate::engine::Guid::new(100);
+        republish(&mut state, &record);
+        assert!(refusal(&state).contains("peer unavailable for ownership validation: tank2/peer"));
+    }
+    /// What `--dry-run` shows is what the snapshot does: the capture admits
+    /// the plan's scope again before and after it snapshots, the same way.
+    #[test]
+    fn the_capture_without_the_peer_agrees_with_its_plan() {
+        use crate::{
+            CaptureStatus,
+            engine::capture::{CaptureBackend, capture_prepared_with},
+        };
+        struct Away {
+            state: NativeState,
+            marker: String,
+        }
+        impl CaptureBackend for Away {
+            fn observe(&mut self) -> Result<NativeState, Error> {
+                Ok(self.state.clone())
+            }
+            fn snapshot(&mut self, names: &[String], id: &str) -> Result<(), Error> {
+                self.marker = id.into();
+                for name in names {
+                    let dataset = self
+                        .state
+                        .inspection
+                        .datasets
+                        .iter()
+                        .find(|d| name.starts_with(&format!("{}@", d.name)))
+                        .unwrap();
+                    let guid = crate::engine::Guid::new(dataset.guid.get() + 500);
+                    let snapshot = crate::engine::Snapshot {
+                        name: name.clone(),
+                        guid,
+                        dataset_guid: dataset.guid,
+                        identity: crate::engine::SnapshotIdentity {
+                            pool_guid: dataset.identity.pool_guid,
+                            guid,
+                            createtxg: crate::engine::Txg::new(900),
+                            objsetid: crate::engine::ObjsetId::new(dataset.guid.get() + 600),
+                        },
+                        userrefs: 0,
+                        defer_destroy: false,
+                        clones: vec![],
+                        holds: vec![],
+                        creation_epoch_seconds: 1,
+                        used_bytes: 0,
+                        referenced_bytes: 0,
+                    };
+                    self.state
+                        .inspection
+                        .snapshots
+                        .get_or_insert_with(Vec::new)
+                        .push(snapshot);
+                }
+                Ok(())
+            }
+            fn capture_marker(&mut self, _: &crate::engine::SnapshotRef) -> Result<String, Error> {
+                Ok(self.marker.clone())
+            }
+        }
+        let backend = |mut state: NativeState| {
+            state.inspection.snapshots.get_or_insert_with(Vec::new);
+            Away {
+                state,
+                marker: String::new(),
+            }
+        };
+        let id = "00112233-4455-4677-8899-aabbccddeeff";
+        let (state, record) = paired_away();
+        let scope = snapshot_scope(&state).unwrap();
+        let mut away = backend(state.clone());
+        let outcome = capture_prepared_with(&scope, "before-change", id, &mut away).unwrap();
+        assert_eq!(outcome.status(), CaptureStatus::Complete);
+        assert_eq!(outcome.points().len(), 2);
+        // The peer's pool imported since the plan: the pair is validated
+        // whole now, so the scope differs, and nothing is snapshotted.
+        let (home, _) = paired();
+        let mut back = state.clone();
+        let mut peer = home
+            .inspection
+            .datasets
+            .iter()
+            .find(|d| d.name == "tank/peer")
+            .unwrap()
+            .clone();
+        peer.name = "tank2/peer".into();
+        peer.identity.pool_guid = crate::engine::Guid::new(200);
+        back.inspection.datasets.push(peer);
+        let mut properties = home.dataset_properties["tank/peer"].clone();
+        properties.insert(
+            PAIR_PROPERTY.into(),
+            prop(record.counterpart().encode().unwrap(), "local"),
+        );
+        back.dataset_properties
+            .insert("tank2/peer".into(), properties);
+        assert!(snapshot_scope(&back).unwrap().peers_not_seen().is_empty());
+        // The other way round: planned with the peer seen, its pool exported
+        // before the capture. Refused alike, with nothing snapshotted.
+        let seen = snapshot_scope(&back).unwrap();
+        let mut gone = backend(state);
+        let error = capture_prepared_with(&seen, "before-change", id, &mut gone).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("capture scope or local dataset incarnation changed since planning"),
+            "{error}"
+        );
+        assert!(gone.marker.is_empty());
+        let mut back = backend(back);
+        assert!(capture_prepared_with(&scope, "before-change", id, &mut back).is_err());
+        assert!(back.marker.is_empty());
     }
     #[test]
     fn a_management_property_this_build_does_not_read_refuses_and_names_its_holder() {

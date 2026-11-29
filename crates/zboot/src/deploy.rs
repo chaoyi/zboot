@@ -27,6 +27,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use zfs_tools::engine::escape_display as shown;
 use zfs_tools::engine::{
     management::Endpoint,
     native,
@@ -812,6 +813,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
     // it; it must still be the reviewed disk, bare and unused.
     bare(&op.review.disk)?;
     let r = &op.review;
+    phase!("partitioning {}", shown(&r.disk.path));
     if !fresh_image(r) {
         // The one gap the wipe leaves: after an NVMe sanitize, LBA 0 holds
         // whatever the controller returns. A stray 0x55AA boot signature there
@@ -854,6 +856,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
 
     // Format the ESP.
     if op.review.external_esp.is_none() {
+        phase!("formatting the ESP {}", shown(&esp.partition.path));
         run(
             "mkfs.vfat",
             &args(&[
@@ -891,6 +894,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
     }
     let expected_hostid = u32::from_str_radix(&op.review.hostid, 16)
         .map_err(|_| refuse("invalid reviewed deploy hostid"))?;
+    phase!("creating pool {}", shown(&op.review.selection.pool));
     create_with_hostid(expected_hostid, || {
         run(
             "zpool",
@@ -937,6 +941,10 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
                 .map_err(|cause| gap_detail("BE creation", cause))?,
         );
         bound_members(&op, false)?;
+        phase!(
+            "extracting the root into {}",
+            shown(op.review.selection.dataset())
+        );
         root_view(&op, RootView::Write, |root| {
             factory::root_tar::extract(factory, root)
         })?;
@@ -957,6 +965,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
 
         // Overlays, hooks and identity. A hook is never replayed: after a
         // failure the unpublished BE goes back to @factory.
+        phase!("configuring it: overlays, hooks and identity");
         let configured = root_view(&op, RootView::Configure, |root| {
             configure(&mut NativeConfigure {
                 op: &op,
@@ -983,6 +992,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
         }
 
         // Seal: sync, record the content and snapshot @deployed.
+        phase!("sealing {}", shown(&snapshot(&op, DEPLOYED_SNAPSHOT)));
         bound_members(&op, false)?;
         run("zpool", &args(&["sync", &op.review.selection.pool]))?;
         let (content, boot) = root_view(&op, RootView::ReadOnly, |root| {
@@ -1003,6 +1013,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
     }
 
     // Install the loader on the ESP.
+    phase!("installing the loader on the ESP");
     bound_members(&op, false)?;
     let esp_review = if let Some(external) = &op.review.external_esp {
         esp::revalidate(external)?;
@@ -1027,6 +1038,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
     // Publish, once every check above has passed. From here a member's
     // pending fence may already be cleared.
     op.published = true;
+    phase!("publishing pool {}", shown(&op.review.selection.pool));
     if op.review.factory.is_some() {
         run("zfs", &be_publish(op.review.selection.dataset()))?;
     }
@@ -1062,6 +1074,7 @@ fn execute(review: &CoreReview, logs: &Path) -> io::Result<CoreOutcome> {
     op.export_intent = Some(evidence);
 
     // Export.
+    phase!("exporting pool {}", shown(&op.review.selection.pool));
     let export = || run("zpool", &args(&["export", &op.review.selection.pool]));
     if is_portable(&op.review) {
         create_with_hostid(0, export)?;

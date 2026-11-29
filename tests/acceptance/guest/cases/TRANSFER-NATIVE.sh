@@ -1,8 +1,9 @@
 # zboot sync into an existing copy: an unpaired copy is refused until it is
 # paired; then a writable source pushes a fresh boundary, keeping the copy's
 # local placement and giving it the copied properties as local values, while
-# a child under the leaf is reported, not copied; a read-only source
-# transfers its existing snapshot without a new capture. Content is read from
+# a child under the leaf is reported, not copied; with the copy's pool
+# exported the source is still snapshotted, and the next sync sends that
+# snapshot; a read-only source transfers its existing snapshot without a new capture. Content is read from
 # the raw copy with the source key.
 . /acceptance/lifecycle.sh
 SRC=/mnt/zfs-e2e/transfer-source
@@ -41,6 +42,15 @@ stage_1() {
     must push zboot sync $S --json
     observe push-after
     step push-all zboot sync --all --json
+    # With the copy's pool exported the working copy is still snapshotted,
+    # its dry run alike, and the next sync sends that snapshot.
+    must export-copy zpool export e2ea
+    put away $SRC/data away
+    must snapshot-away-preview zboot snapshot $S@away --dry-run --json
+    must snapshot-away zboot snapshot $S@away --json
+    must import-copy zpool import -N -o cachefile=none -d /dev e2ea
+    must sync-away zboot sync $S --json
+    observe away-after
     # Keep the copy unopened until the last transfer: native key loading and
     # mounting can change encrypted accounting even when mounted ro.
     put readonly $SRC/data readonly

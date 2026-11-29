@@ -19,6 +19,17 @@ anything, then lists the boot environments it found, numbered, with their
 kernels; interrupted operations; and pools it could not import, with the
 reason (another host's, a name already taken, damaged).
 
+Below the listing one line says where this UKI was loaded from, as
+systemd-stub recorded it in `LoaderDevicePartUUID`: `Loaded from ESP
+/dev/nvme1n1p9 (PARTUUID …) on MODEL, serial SERIAL.`, or `Loaded from the
+USB stick MODEL, serial SERIAL: ESP …` when that disk is on USB. When the
+stub recorded no partition the line says only that (`The EFI stub recorded
+no loader partition for this boot`); a network boot and media without a
+partition table both look like this. Without UEFI variables it says the
+loader is unknown. The partition is looked up again at every listing, so a
+recorded partition no attached disk carries yet, or a second disk carrying
+the same PARTUUID that appears later, shows at the next listing.
+
 The console only appends lines, so a serial console or a screen without
 scrollback reads the same. The menu waits to list until pool discovery has
 been quiet for a second, at most three seconds after it starts, then lists
@@ -33,10 +44,26 @@ boot default on the host it counts down five seconds and boots it; a key
 cancels the countdown for good. With no default or more than one it waits.
 When something makes automatic boot unsafe it prints
 `Automatic boot is off: REASON` and waits: a `canmount=on` dataset inside a
-boot environment, a hibernation image or a device that could hide one,
-devices it cannot read, or an adopted host's active pool that is not
-entirely on local NVMe or SATA disks (so a host whose pool is on USB, SAS or
-virtio never counts down). A `canmount=on` dataset inside one boot
+boot environment, a hibernation image, devices it cannot read, or an adopted
+host's active pool that is not entirely on local NVMe or SATA disks (so a
+host whose pool is on USB, SAS or virtio never counts down).
+
+A hibernation image here means any device whose swap signature a
+hibernating kernel rewrote (`blkid` shows `swsuspend`), a whole disk that
+carries a partition table included. Nothing else counts: not a filesystem
+that could hold a swapfile, and not an encrypted or LVM volume the menu
+cannot open.
+An image in a swapfile or inside an encrypted volume is therefore invisible
+to the menu, and the countdown runs as a direct boot would. A visible image
+makes every writable command refuse. If the host's pools record no hostid,
+its boot environments are listed, and booting one by number lets its
+initramfs resume the image. Otherwise the image also stops the menu from
+adopting the host's hostid (`menu hostid: a hibernation image is present on
+DEVICE …`), so the host's active pools stay closed and are not listed; from
+the shell, discard the image with `mkswap DEVICE` (the hibernated session is
+lost), then `rescan`.
+
+A `canmount=on` dataset inside one boot
 environment also makes the menu refuse every other boot environment: boot
 the one that owns it and run the `zfs set canmount=noauto` command the
 refusal prints.
@@ -81,11 +108,31 @@ The menu accepts SSH connections over wired Ethernet only, as `root`. It
 uses the one wired interface that has a link. With two or more linked it
 refuses to choose, and with none after ten seconds it gives up; either way
 no SSH starts and the reason shows only on the console. On a host with
-several cabled interfaces, leave one connected.
+several cabled interfaces, leave one connected. It then waits for a DHCP
+lease: up to a minute when it starts SSH for one-boot keys (also when
+`connect` retries that start), nine seconds for a password `connect`, and
+it refuses a lease it cannot use.
+
+SSH for one-boot keys starts before the menu looks for pools. Until it has
+a lease or gives up, which with a link but no DHCP answer is up to about 71
+seconds (the minute and udhcpc's margin), the console reads no keys and no
+pool is imported; one line says `Menu SSH: waiting up to 60 seconds for a
+wired DHCP lease`. A `connect` that retries with the keys holds the console
+as long.
+
+When SSH for one-boot keys does not start (no link, no lease), the console
+says why and that `connect` retries it. The keys stay in RAM for the rest
+of that menu run, so after fixing the cause (reseating a plug, say),
+`connect` starts key-only SSH again for the same keys, with a new host key
+as every start makes. `connect --new` gives password access instead; from
+then on, as after a key-only session has run, `connect` says that key-only
+access is spent and gives a password. The keys are spent when key-only SSH
+starts, not when someone logs in: if it starts and then stops before the
+controller logs in (its lease ends, say), `connect` gives only a password.
 
 | Situation | What to do |
 |---|---|
-| The host still runs | `zboot reboot --menu --key FILE` writes the keys in FILE to `zboot/authorized_keys` on the ESP the next boot loads and reboots ([CLI](CLI.md#menu-and-remote-access) says which ESP, and when to add `--esp PART`). The menu then waits ten minutes instead of counting down, and starts wired DHCP and SSH for those keys only, never a password. It deletes the file before anything starts, so this happens once; if the file cannot be deleted, SSH does not start. |
+| The host still runs | `zboot reboot --menu --key FILE` writes the keys in FILE to `zboot/authorized_keys` on the ESP the next boot loads and reboots ([CLI](CLI.md#menu-and-remote-access) says which ESP, and when to add `--esp PART`). The menu then waits ten minutes instead of counting down, and starts wired DHCP and SSH for those keys only, never a password. It deletes the file before anything starts, so this happens once (`connect` can retry a failed start in the same menu run, above); if the file cannot be deleted, SSH does not start. |
 | A stick | Write plain OpenSSH public keys (no key options) to `zboot/authorized_keys` on the stick's ESP. The next boot from it behaves as above. |
 | Network boot | Have the loader (iPXE, say) pass `zboot.ssh_key=TYPE:BASE64` (repeatable). Its arguments replace the UKI's embedded command line, so repeat that line too: `zboot.recovery=1` and the consoles ([BUILD](BUILD.md)). Firmware HTTP boot passes no arguments, and under Secure Boot the stub ignores them; use `connect` then. |
 | Someone at the console | With SSH inactive they type `connect`, which prints the address, the host key fingerprint and a one-time password. Check the fingerprint before you accept the key. The password is valid until its first login or the end of that session. |
@@ -102,7 +149,7 @@ Menu SSH enabled on ADDRESS (IFACE). Host key fingerprint: SHA256:...
 Host key words: 1 WORD 2 WORD 3 WORD 4 WORD 5 WORD 6 WORD
 ```
 
-The host key is made in RAM at each boot. The six words are the first 66
+The host key is made in RAM each time SSH starts. The six words are the first 66
 bits of its SHA-256 fingerprint, 11 bits per word, from the BIP-39 English
 list: word N is bits 11(N-1) to 11N of the digest. They are easier to read
 out and type than base64. A tool can still read the `SHA256:` line. Fleet's
@@ -193,6 +240,66 @@ and activates it. With A reachable and B level with it or behind, `primary`
 fences A, transfers its last changes and swaps the roles, losing nothing.
 Rebuild A later with `restore`, or with `deploy --empty`, `zpool import` and
 `sync` as in [CLI.md](CLI.md#everyday-use).
+
+## A pair's other disk away
+
+While the fenced copy's pool is not imported, because its disk is detached or
+the pool is exported, the working copy keeps running. `zboot snapshot` still
+takes it. It says on stderr that the peer's pool is not imported, so the pair
+was not checked; the snapshot is of this side only. `snapshot` refuses while
+the working copy's pool records an unfinished operation, or while the working
+copy keeps the saved placement of a `primary` under way. `zboot status` names
+the operation. A `fork` interrupted while the peer was away is resumed or
+abandoned as it is. A `fork NAME` started with the peer present and cut
+before its capture was recorded cannot resume while the peer is away;
+abandon it, or import the peer's pool first. Any other operation needs the peer's pool
+imported first ([Interrupted operations](#interrupted-operations)).
+
+`zboot fork ROOT@SNAP NAME` makes a boot environment of such a snapshot,
+under the same conditions and with the same kind of line. The fork is not
+paired, so the Menu boots it without the peer; `--boot` selects it for the
+next boot. `zboot fork NAME` on the running working copy takes the
+snapshot first and then forks it; interrupted or refused between the two,
+it leaves only that snapshot, and says how to fork it. In the zboot UKI no
+root is running, so there take the snapshot, then fork it, with full dataset
+names. If a Change goes wrong while the copy's disk is away, this is the way
+back:
+
+```sh
+zboot snapshot rpool/ROOT/default@before   # before the Change, as Fleet does
+zboot fork rpool/ROOT/default@before rpool/ROOT/before --boot
+# reboot; once rpool/ROOT/before is running, stay on it:
+zboot default rpool/ROOT/before
+```
+
+Without `default`, the boot after that returns to the pool's default, the
+root the Change broke. While the peer's pool is still away the Menu refuses
+that root and waits at its prompt; once the peer is back, it boots it.
+
+You are then running an unpaired root. The pair still joins the old root and
+its copy, and `zboot sync` keeps sending the old root: nothing written in the
+fork reaches the copy until the pair is rebuilt around it (unpair,
+`zfs promote` the fork, drop the old root, pair again;
+[Pairs](CLI.md#pairs)).
+
+Everything else that needs the pair refuses until the peer's pool is back:
+
+- `sync`;
+- `default`, `cmdline` and `chroot` on that working copy;
+- zsnap's scheduled snapshots and pruning of that root: each run reports the
+  root as failed and exits non-zero, so a timer's service unit fails each
+  time, and nothing else alerts;
+- the Menu, which will not boot that working copy at the next boot without
+  its peer.
+
+The way on is to import the peer's pool with `zpool import POOL`. Then
+`zboot sync` sends every snapshot taken meanwhile if the pair still stands,
+and refuses if the peer was taken over elsewhere. With the disk gone for
+good, end the pair with a typed `zboot unpair DATASET`; the working copy then
+stands on its own. A fork made meanwhile is an ordinary fork of the working
+copy. `sync` runs with it in place, but `primary` refuses, naming it, until
+it is dropped with `zboot drop NAME`, or until the pair is ended before the
+fork is promoted.
 
 ## Restore a disk
 

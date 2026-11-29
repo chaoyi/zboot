@@ -70,10 +70,26 @@ pub fn candidates(state: &NativeState) -> Vec<BootCandidate> {
     result
 }
 
-/// Render the BE tree, then any adopted identity, which must stay visible.
+/// Where the loader came from. An answer that names no partition is kept
+/// for the menu run; a partition is looked up at every listing.
+fn loader_line() -> String {
+    static KEPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(line) = KEPT.get() {
+        return line.clone();
+    }
+    let (line, kept) = crate::remote_access::observe_loader_line();
+    if kept {
+        let _ = KEPT.set(line.clone());
+    }
+    line
+}
+
+/// Render the BE tree, then where the loader came from and any adopted
+/// identity, which must stay visible.
 pub(super) fn render_menu(inventory: &MenuInventory) -> Result<()> {
     render_menu_listing(inventory, &mut io::stdout())?;
     discovery::progress().render(&mut io::stdout())?;
+    println!("{}", loader_line());
     if let Some(adoption) = hostid_adopt::adopted() {
         for line in hostid_adopt::banner(&adoption) {
             println!("{line}");

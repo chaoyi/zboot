@@ -286,6 +286,12 @@ pub fn apply_with(plan: &Plan, backend: &mut impl Backend) -> io::Result<Applied
     let shown = bound(&plan.deploy);
     let selection = plan.deploy.selection.clone();
     backend.verify_loader(&plan.deploy.artifacts)?;
+    // The wipe checks the disk against its review once more and can still
+    // refuse, so the line does not claim the erase has begun.
+    phase!(
+        "checking {} again, then erasing it",
+        zfs_tools::engine::escape_display(&plan.wipe.identity.path)
+    );
     let wipe = backend.wipe(&plan.wipe)?;
     let after_erase = |error: io::Error| {
         refuse(format!(
@@ -936,10 +942,19 @@ mod tests {
         let mut fake = Fake::new();
         let plan = plan_with(&args(), &mut fake).unwrap();
         fake.calls.clear();
+        crate::output::take_phases();
         let applied = apply_with(&plan, &mut fake).unwrap();
         assert_eq!(
             fake.calls,
             ["verify_loader", "wipe", "attempt", "replan", "deploy_apply"]
+        );
+        // The erase, which can take minutes, is named before it starts.
+        assert_eq!(
+            crate::output::take_phases(),
+            [format!(
+                "checking {} again, then erasing it",
+                plan.wipe.identity.path
+            )]
         );
         // The engine applied the review made on the erased disk.
         assert_ne!(applied.review.operation_id, plan.deploy.operation_id);

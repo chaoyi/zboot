@@ -141,6 +141,27 @@ pub fn leaf_arguments(stream: &LeafStream) -> Result<(Vec<String>, Vec<String>),
     Ok((send, receive))
 }
 
+/// The size `zfs send -n -P` estimates for STREAM's send. A dry run: it
+/// sends nothing and takes no hold.
+pub fn leaf_estimate(stream: &LeafStream) -> Result<Option<u64>, Error> {
+    let (send, _) = leaf_arguments(stream)?;
+    Ok(estimated_size(&native::run("zfs", &dry_run(send))?))
+}
+
+/// SEND's arguments with `-n -P` after `send`.
+fn dry_run(mut send: Vec<String>) -> Vec<String> {
+    send.splice(1..1, ["-n".to_owned(), "-P".to_owned()]);
+    send
+}
+
+/// The total of `zfs send -n -P` output, printed last as `size\tBYTES`.
+fn estimated_size(text: &str) -> Option<u64> {
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("size\t"))
+        .and_then(|bytes| bytes.trim().parse().ok())
+}
+
 /// Run one leaf stream after checking that the source and its points are
 /// still the bound incarnations. Both ends are the host's own `zfs`.
 pub fn leaf_replicate(stream: &LeafStream) -> Result<StreamOutcome, Error> {
@@ -342,6 +363,27 @@ mod tests {
         let (send, receive) = leaf_arguments(&incremental).unwrap();
         assert_eq!(send, ["send", "-w", "-I", "a/data@one", "a/data@two"]);
         assert_eq!(receive, ["receive", "-u", "b/zboot-receive-x/root"]);
+    }
+    #[test]
+    fn the_estimate_is_a_dry_run_of_the_same_send() {
+        let mut incremental = leaf();
+        incremental.create.clear();
+        let mut base = incremental.boundary.clone();
+        base.name = "a/data@one".into();
+        base.identity.createtxg = Txg::new(10);
+        base.identity.guid = Guid::new(8);
+        incremental.base = Some(base);
+        let (send, _) = leaf_arguments(&incremental).unwrap();
+        assert_eq!(
+            dry_run(send),
+            ["send", "-n", "-P", "-w", "-I", "a/data@one", "a/data@two"]
+        );
+        // OpenZFS 2.4 prints one row per snapshot, then the total.
+        let output = "incremental\tone\ta/data@mid\t4096\n\
+                      incremental\tmid\ta/data@two\t1310720\n\
+                      size\t1314816\n";
+        assert_eq!(estimated_size(output), Some(1_314_816));
+        assert_eq!(estimated_size("full\ta/data@two\t5\n"), None);
     }
     #[test]
     fn a_leaf_stream_refuses_unsafe_creation_values_and_foreign_points() {

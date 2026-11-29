@@ -821,16 +821,32 @@ fn resolve_targets(command: &mut Verb, menu: bool) -> Result<(), Box<dyn std::er
         Verb::Cmdline {
             dataset: dataset @ None,
             ..
-        }
-        | Verb::Fork {
-            snapshot: dataset @ None,
-            ..
         } => {
             *dataset = Some(names::resolve(None, running.as_deref())?);
+        }
+        Verb::Fork {
+            snapshot: source @ None,
+            ..
+        } => {
+            *source = Some(running_fork_source(running.as_deref())?);
         }
         _ => {}
     }
     Ok(())
+}
+
+/// `fork DEST` captures the running boot environment. Where none runs, as
+/// in the zboot UKI, the refusal names the two steps that work there.
+fn running_fork_source(running: Option<&str>) -> Result<String, zfs_tools::engine::Error> {
+    if running.is_none() {
+        return Err(zfs_tools::engine::Error::Refused(
+            "a fork without a snapshot captures the running boot environment, and none runs \
+             here: take `zboot snapshot ROOT@SNAP`, then `zboot fork ROOT@SNAP DEST`, with full \
+             dataset names"
+                .into(),
+        ));
+    }
+    names::resolve(None, running)
 }
 
 pub fn main<I, T>(args: I) -> i32
@@ -1012,6 +1028,20 @@ fn run_parsed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Without a running boot environment (the zboot UKI), `fork DEST` says
+    /// to snapshot first and fork that snapshot.
+    #[test]
+    fn a_fork_without_a_snapshot_and_no_running_root_names_the_two_steps() {
+        let error = running_fork_source(None).unwrap_err().to_string();
+        assert!(
+            error.contains("`zboot snapshot ROOT@SNAP`, then `zboot fork ROOT@SNAP DEST`"),
+            "{error}"
+        );
+        assert_eq!(
+            running_fork_source(Some("rpool/ROOT/a")).unwrap(),
+            "rpool/ROOT/a"
+        );
+    }
     #[test]
     fn only_session_and_read_only_commands_skip_the_writer_lock() {
         let parse = |args: &[&str]| {

@@ -717,6 +717,15 @@ fn serial_from_sysfs_with(
 fn serial_from_sysfs(path: &Path) -> Result<Option<String>, Error> {
     serial_from_sysfs_with(path, |p| fs::read_to_string(p))
 }
+/// Whether the block device MAJ:MIN is attached by USB: its sysfs device path
+/// passes through a USB bus. False when the path cannot be read.
+pub fn on_usb(number: &str) -> bool {
+    sysfs_path(number).is_ok_and(|path| usb_path(Path::new(&path)))
+}
+fn usb_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().as_encoded_bytes().starts_with(b"usb"))
+}
 pub fn normalize_landscape_with(
     inventory: &mut Landscape,
     mut serial: impl FnMut(&str) -> Result<Option<String>, Error>,
@@ -1639,6 +1648,18 @@ mod tests {
         .unwrap();
         assert_eq!(serial.as_deref(), Some("kernel-serial"));
         assert_eq!(calls, ["serial", "device/serial"]);
+    }
+    #[test]
+    fn a_disk_is_on_usb_when_its_sysfs_path_passes_through_a_usb_bus() {
+        assert!(usb_path(Path::new(
+            "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb"
+        )));
+        assert!(!usb_path(Path::new(
+            "/sys/devices/pci0000:00/0000:00:1d.0/0000:3d:00.0/nvme/nvme1/nvme1n1"
+        )));
+        assert!(!usb_path(Path::new(
+            "/sys/devices/pci0000:00/0000:00:17.0/ata3/host2/target2:0:0/2:0:0:0/block/sda"
+        )));
     }
     #[test]
     fn unreadable_scsi_serial_uses_only_the_nearest_usb_device() {

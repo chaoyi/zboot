@@ -240,8 +240,11 @@ def stage_8(console):
         'sync /run/zt-connect-arm/zboot/authorized_keys; sync /run/zt-connect-arm/zboot; '
         'umount /run/zt-connect-arm')
     setting = shlex.quote('console=ttyS0,115200 zt.case=EFI-CONNECT zt.stage=11')
+    # The console merges both streams; the UKI names its pool reopen on
+    # stderr, so that goes to a file and the step's output stays the JSON.
     console.must('arm-repair-cmdline', f'set -e; zboot cmdline {ROOT} --set {setting} --dry-run --json > /dev/null; '
-        f'zboot cmdline {ROOT} --set {setting} --json')
+        f'zboot cmdline {ROOT} --set {setting} --json 2> /run/zt-connect-cmdline.err')
+    console.must('arm-repair-cmdline-phases', 'cat /run/zt-connect-cmdline.err')
     console.leave_shell()
 
 
@@ -588,6 +591,9 @@ def verdict(ev, check):
                 'armed request retains the exact public byte count')
     check.equal(last.step('arm-repair-cmdline').json.get('mode'), 'applied',
                 'normal CLI applies the installed stage11 command line')
+    check.equal(last.step('arm-repair-cmdline-phases').out.splitlines(),
+                ['  reopening pool e2ea writable', '  returning pool e2ea to read-only'],
+                'the UKI names its writable reopen and its return to read-only on stderr')
     repair = repair_boot.step('ssh-kernel-repair')
     check.equal(repair.rc, 0, 'normal zboot chroot completes the authenticated repair')
     check.contains(repair.out, 'ZT_REPAIR_APPLIED\non\n', 'writer returns the selected pool to readonly')

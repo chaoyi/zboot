@@ -64,6 +64,57 @@ struct Manager {
     /// The live session's console lines: address, host key words and
     /// fingerprint, and the admitted keys. The menu repeats them last.
     banner: Vec<String>,
+    keyed: Keyed,
+}
+
+/// This boot's one-time public keys, from the ESP or the command line, as
+/// `connect` may still use them. They live in RAM only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Keyed {
+    /// This boot was given none.
+    #[default]
+    None,
+    /// Their start failed; `connect` retries it with them.
+    Retry(PublicKeys),
+    /// A keyed session started, or `connect --new` chose a password.
+    Spent,
+}
+
+impl Keyed {
+    /// What `connect` starts: these keys, or a password (`None`), and the
+    /// line that says which.
+    fn choice(&self, new_password: bool) -> (Option<PublicKeys>, Option<&'static str>) {
+        match (self, new_password) {
+            (Keyed::Retry(keys), false) => (
+                Some(keys.clone()),
+                Some(
+                    "Retrying key-only SSH with this boot's keys; connect --new gives password access instead.",
+                ),
+            ),
+            (Keyed::Retry(_), true) => (
+                None,
+                Some(
+                    "Password access replaces this boot's key-only SSH; connect no longer retries it.",
+                ),
+            ),
+            (Keyed::Spent, false) => (
+                None,
+                Some("This boot's key-only SSH is spent; connect gives password access only."),
+            ),
+            (Keyed::Spent | Keyed::None, _) => (None, None),
+        }
+    }
+
+    /// After a start: `keyed` whether it used these keys.
+    fn after(self, keyed: bool, new_password: bool, started: bool) -> Keyed {
+        match self {
+            Keyed::None => Keyed::None,
+            _ if new_password => Keyed::Spent,
+            Keyed::Retry(keys) if keyed && !started => Keyed::Retry(keys),
+            Keyed::Retry(_) if keyed => Keyed::Spent,
+            other => other,
+        }
+    }
 }
 impl Manager {
     fn queue(&mut self, event: Event) -> Result<()> {
@@ -514,7 +565,57 @@ fn disable_ipv6(iface: &str) -> Result<()> {
     Ok(())
 }
 
-fn dhcp_lease(work: &Path, iface: &str, custody: &custody::Owned) -> Result<Lease> {
+/// How many DHCP discovers a start sends, `DISCOVER_SECONDS` apart, before it
+/// gives up. A keyed start has a controller waiting on it and nobody to type
+/// `connect` again, so it tries for a minute: time to reseat a plug. A
+/// console `connect` gives up after nine seconds and can be typed again.
+const KEYED_DISCOVERS: u32 = 20;
+const CONSOLE_DISCOVERS: u32 = 3;
+const DISCOVER_SECONDS: u32 = 3;
+
+fn discovers(keyed: bool) -> u32 {
+    if keyed {
+        KEYED_DISCOVERS
+    } else {
+        CONSOLE_DISCOVERS
+    }
+}
+
+/// The udhcpc arguments for `discovers` tries on IFACE.
+fn udhcpc_args(iface: &str, discovers: u32) -> Vec<String> {
+    let tries = discovers.to_string();
+    let pause = DISCOVER_SECONDS.to_string();
+    [
+        "udhcpc",
+        "-f",
+        "-n",
+        "-q",
+        "-o",
+        "-O",
+        "subnet",
+        "-O",
+        "router",
+        "-O",
+        "lease",
+        "-t",
+        &tries,
+        "-T",
+        &pause,
+        "-i",
+        iface,
+        "-s",
+        "/usr/lib/zboot/menu-dhcp.sh",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// When a udhcpc that has not exited is killed: its tries, and margin.
+fn dhcp_deadline(discovers: u32) -> Duration {
+    Duration::from_secs(u64::from(discovers * DISCOVER_SECONDS) + 11)
+}
+
+fn dhcp_lease(work: &Path, iface: &str, custody: &custody::Owned, discovers: u32) -> Result<Lease> {
     let lease = work.join("dhcp-lease");
     match fs::remove_file(&lease) {
         Ok(()) => {}
@@ -525,27 +626,7 @@ fn dhcp_lease(work: &Path, iface: &str, custody: &custody::Owned) -> Result<Leas
     // lease lifetime in RAM. DNS, other routes, domains and hooks are ignored.
     let mut command = Command::new("/bin/busybox");
     command
-        .args([
-            "udhcpc",
-            "-f",
-            "-n",
-            "-q",
-            "-o",
-            "-O",
-            "subnet",
-            "-O",
-            "router",
-            "-O",
-            "lease",
-            "-t",
-            "3",
-            "-T",
-            "3",
-            "-i",
-            iface,
-            "-s",
-            "/usr/lib/zboot/menu-dhcp.sh",
-        ])
+        .args(udhcpc_args(iface, discovers))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -558,7 +639,7 @@ fn dhcp_lease(work: &Path, iface: &str, custody: &custody::Owned) -> Result<Leas
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() >= Duration::from_secs(20) {
+        if start.elapsed() >= dhcp_deadline(discovers) {
             child.kill()?;
             child.wait()?;
             return Err(refuse("wired DHCP lease timed out"));
@@ -566,7 +647,10 @@ fn dhcp_lease(work: &Path, iface: &str, custody: &custody::Owned) -> Result<Leas
         std::thread::sleep(Duration::from_millis(50));
     };
     if !status.success() {
-        return Err(refuse("wired DHCP lease was not obtained"));
+        return Err(refuse(format!(
+            "wired DHCP lease was not obtained in {} seconds",
+            discovers * DISCOVER_SECONDS
+        )));
     }
     let file = OpenOptions::new()
         .read(true)
@@ -1407,15 +1491,55 @@ pub(super) fn banner() -> Vec<String> {
     }
 }
 
+fn manager() -> Result<std::sync::MutexGuard<'static, Manager>> {
+    SSHD.get_or_init(|| Mutex::new(Manager::default()))
+        .lock()
+        .map_err(|_| refuse("Menu SSH state poisoned"))
+}
+
+/// Start key-only SSH for this boot's keys. If it fails they stay in RAM, so
+/// `connect` can retry it once the cause (a plug, say) is fixed.
 pub(super) fn start_keys(keys: &PublicKeys) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    start(Some(keys), false)
+    let result = start(Some(keys), false);
+    manager()?.keyed = if result.is_ok() {
+        Keyed::Spent
+    } else {
+        Keyed::Retry(keys.clone())
+    };
+    result.map_err(|error| {
+        refuse(format!(
+            "{error}; type connect to retry key-only SSH with this boot's keys, or connect --new for password access"
+        ))
+    })
 }
 
+/// Show the live session, retry a failed key-only start, or start password
+/// SSH; `--new` always issues a password.
 pub(super) fn connect(new_password: bool) -> Result<()> {
-    start(None, new_password)
+    let (keys, note) = {
+        let manager = manager()?;
+        if manager.session.is_some() && !new_password {
+            (None, None)
+        } else {
+            manager.keyed.choice(new_password)
+        }
+    };
+    if let Some(note) = note {
+        println!("{note}");
+    }
+    let result = start(keys.as_ref(), new_password);
+    let mut manager = manager()?;
+    manager.keyed =
+        std::mem::take(&mut manager.keyed).after(keys.is_some(), new_password, result.is_ok());
+    match result {
+        Err(error) if matches!(manager.keyed, Keyed::Retry(_)) => Err(refuse(format!(
+            "{error}; connect retries key-only SSH again, connect --new gives password access"
+        ))),
+        result => result,
+    }
 }
 
 fn start(keys: Option<&PublicKeys>, new_password: bool) -> Result<()> {
@@ -1490,7 +1614,17 @@ fn start(keys: Option<&PublicKeys>, new_password: bool) -> Result<()> {
         run("/bin/ip", &["-4", "address", "flush", "dev", &iface])?;
         flush_routes(&iface, |args| run("/bin/ip", args))?;
         run("/bin/ip", &["link", "set", "dev", &iface, "up"])?;
-        let lease = dhcp_lease(&work, &iface, custody.as_ref().expect("unspawned custody"))?;
+        let tries = discovers(keys.is_some());
+        println!(
+            "Menu SSH: waiting up to {} seconds for a wired DHCP lease on {iface}.",
+            tries * DISCOVER_SECONDS
+        );
+        let lease = dhcp_lease(
+            &work,
+            &iface,
+            custody.as_ref().expect("unspawned custody"),
+            tries,
+        )?;
         let deadline = Instant::now() + Duration::from_secs(u64::from(lease.session_seconds));
         let cidr = format!("{}/{}", lease.address, lease.prefix);
         run("/bin/ip", &["address", "replace", &cidr, "dev", &iface])?;
@@ -1599,6 +1733,60 @@ mod tests {
     }
     fn observe(log: &mut LogState, bytes: &[u8]) -> Option<Event> {
         log.record(bytes, || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn a_keyed_start_tries_dhcp_for_a_minute_and_a_console_start_for_nine_seconds() {
+        let tries = |args: &[String]| {
+            let at = args.iter().position(|a| a == "-t").unwrap();
+            (args[at + 1].clone(), args[at + 3].clone())
+        };
+        assert_eq!(discovers(true), 20);
+        assert_eq!(
+            tries(&udhcpc_args("enp1s0", discovers(true))),
+            ("20".into(), "3".into())
+        );
+        assert_eq!(dhcp_deadline(discovers(true)), Duration::from_secs(71));
+        // A console connect keeps its nine seconds and its 20-second guard.
+        assert_eq!(
+            tries(&udhcpc_args("enp1s0", discovers(false))),
+            ("3".into(), "3".into())
+        );
+        assert_eq!(dhcp_deadline(discovers(false)), Duration::from_secs(20));
+        let args = udhcpc_args("enp1s0", 3);
+        assert_eq!(args[..5], ["udhcpc", "-f", "-n", "-q", "-o"]);
+        assert!(args.windows(2).any(|w| w == ["-i", "enp1s0"]));
+    }
+
+    #[test]
+    fn connect_retries_a_failed_key_only_start_until_it_starts_or_a_password_replaces_it() {
+        let keys = crate::remote_access::parse_public_keys(
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n",
+        )
+        .unwrap();
+        let retry = Keyed::Retry(keys.clone());
+        // connect retries with the kept keys; --new issues a password.
+        let (with, note) = retry.choice(false);
+        assert_eq!(with.as_ref(), Some(&keys));
+        assert!(note.unwrap().starts_with("Retrying key-only SSH"));
+        let (with, note) = retry.choice(true);
+        assert!(with.is_none() && note.unwrap().starts_with("Password access replaces"));
+        // A failed retry keeps the keys; a started one spends them, as does --new.
+        assert_eq!(retry.clone().after(true, false, false), retry);
+        assert_eq!(retry.clone().after(true, false, true), Keyed::Spent);
+        assert_eq!(retry.clone().after(false, true, true), Keyed::Spent);
+        assert_eq!(retry.clone().after(false, true, false), Keyed::Spent);
+        // Spent, connect says plainly that only a password is left.
+        let (with, note) = Keyed::Spent.choice(false);
+        assert!(with.is_none());
+        assert_eq!(
+            note,
+            Some("This boot's key-only SSH is spent; connect gives password access only.")
+        );
+        assert_eq!(Keyed::Spent.choice(true), (None, None));
+        // A boot given no keys gives password access without a word.
+        assert_eq!(Keyed::None.choice(false), (None, None));
+        assert_eq!(Keyed::None.after(false, true, true), Keyed::None);
     }
 
     #[test]

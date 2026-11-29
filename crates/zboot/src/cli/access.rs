@@ -209,6 +209,7 @@ impl Access {
             return Ok(());
         }
         crate::menu::hostid_adopt::require_no_image()?;
+        phase!("reopening {} writable", pool_listing(pools.keys()));
         self.writable.open(&pools)
     }
 
@@ -221,8 +222,21 @@ impl Access {
         let _lock = (self.reopen == Reopen::Chroot)
             .then(|| brief_lock("chroot pool cleanup"))
             .transpose()?;
+        phase!(
+            "returning {} to read-only",
+            pool_listing(self.writable.names().iter())
+        );
         self.writable.close()
     }
+}
+
+/// `pool NAME` or `pools A, B` for a phase line.
+fn pool_listing<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let names: Vec<_> = names
+        .map(|name| zfs_tools::engine::escape_display(name))
+        .collect();
+    let noun = if names.len() == 1 { "pool" } else { "pools" };
+    format!("{noun} {}", names.join(", "))
 }
 
 fn brief_lock(purpose: &str) -> Result<zfs_tools::engine::lock::WriterLock> {
@@ -522,6 +536,14 @@ pub(crate) mod tests {
             fake.create(name);
         }
         fake
+    }
+
+    #[test]
+    fn the_reopen_phase_lines_name_the_pools() {
+        let one = ["rpool".to_owned()];
+        assert_eq!(pool_listing(one.iter()), "pool rpool");
+        let two = ["a".to_owned(), "b\n".to_owned()];
+        assert_eq!(pool_listing(two.iter()), "pools a, b\\u{a}");
     }
 
     /// The pools a command reopens, of those its plan names: the ones

@@ -22,11 +22,12 @@
 //!
 //! An adopted hostid turns off OpenZFS's only guard against a second writer
 //! of a non-multihost pool, and a hibernation image resumed after a write
-//! would damage the pool. A known image therefore blocks every writable
-//! handoff and Menu action; places that could hold one unseen (encrypted,
-//! LVM or RAID volumes, filesystems that can carry a swapfile) and members
-//! not directly on a local NVMe or SATA disk keep the countdown off, so only
-//! an operator's explicit selection boots.
+//! would damage the pool. A hibernation image the Menu can see (a swap
+//! signature the hibernating kernel rewrote) therefore blocks adoption, every
+//! writable Menu action and the countdown, so only an operator's explicit
+//! selection boots. A place that could hold an image the Menu cannot see (a
+//! swapfile, an encrypted or LVM volume) blocks nothing: it is no evidence.
+//! Members not directly on a local NVMe or SATA disk keep the countdown off.
 
 use super::{RecoveryError, Result, refuse};
 use crate::{
@@ -47,11 +48,6 @@ const ADOPTED_RECORD: &str = "/run/zboot-hostid-adopted";
 const MAX_MEMBERS: usize = 256;
 /// Transports whose disks belong to this machine alone.
 const LOCAL_TRANSPORTS: [&str; 3] = ["nvme", "sata", "ata"];
-/// Filesystems that can hold a swapfile, and so a hibernation image the Menu
-/// does not examine.
-const SWAPFILE_FILESYSTEMS: [&str; 8] = [
-    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Decision {
@@ -99,36 +95,28 @@ pub(super) enum Import {
     All,
 }
 
-/// Places a hibernation image could be.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Hazards {
-    /// Swap signatures holding a hibernation image.
-    pub(super) images: Vec<String>,
-    /// Places the Menu does not look into: encrypted, LVM and RAID volumes,
-    /// and filesystems that can hold a swapfile.
-    pub(super) unexamined: Vec<String>,
-}
-
-/// Classify every block device. Pure for tests.
-pub(super) fn hazards(rows: &[Block]) -> Hazards {
-    fn walk(rows: &[Block], hazards: &mut Hazards) {
+/// The devices holding a hibernation image, by path. Pure for tests.
+///
+/// The only evidence is libblkid's `swsuspend`: a swap header whose signature
+/// a hibernating kernel replaced with its own (`S1SUSPEND`, written by
+/// `mark_swapfiles` in kernel/power/swap.c and put back as soon as a resume
+/// reads it) or another hibernator's. A filesystem that could hold a swapfile
+/// is not evidence, nor is an encrypted or LVM volume the Menu cannot open.
+/// Every `swsuspend` counts, wherever it is, including a whole disk that
+/// carries a partition table: a hibernating kernel rewrites only the end of
+/// the swap header's page, so a table kept in front of it survives.
+pub(super) fn hibernation_images(rows: &[Block]) -> Vec<String> {
+    fn walk(rows: &[Block], images: &mut Vec<String>) {
         for row in rows {
-            match device::clean(&row.fstype).as_deref() {
-                Some("swsuspend") => hazards.images.push(row.path.clone()),
-                Some("crypto_LUKS" | "LVM2_member" | "linux_raid_member") => {
-                    hazards.unexamined.push(row.path.clone())
-                }
-                Some(fs) if SWAPFILE_FILESYSTEMS.contains(&fs) => {
-                    hazards.unexamined.push(row.path.clone())
-                }
-                _ => {}
+            if device::clean(&row.fstype).as_deref() == Some("swsuspend") {
+                images.push(row.path.clone());
             }
-            walk(&row.children, hazards);
+            walk(&row.children, images);
         }
     }
-    let mut found = Hazards::default();
-    walk(rows, &mut found);
-    found
+    let mut images = Vec::new();
+    walk(rows, &mut images);
+    images
 }
 
 fn zfs_members(rows: &[Block], members: &mut Vec<String>) {
@@ -142,10 +130,10 @@ fn zfs_members(rows: &[Block], members: &mut Vec<String>) {
 
 struct Observation {
     labels: Vec<Label>,
-    hazards: Hazards,
+    images: Vec<String>,
 }
 
-/// Read every ZFS member label and every place a hibernation image could be.
+/// Read every ZFS member label and every hibernation image.
 fn observe() -> Result<Observation> {
     let landscape = device::observe_landscape()?;
     let mut paths = Vec::new();
@@ -159,7 +147,7 @@ fn observe() -> Result<Observation> {
     }
     Ok(Observation {
         labels,
-        hazards: hazards(&landscape.blockdevices),
+        images: hibernation_images(&landscape.blockdevices),
     })
 }
 
@@ -521,7 +509,7 @@ pub(super) fn automatic() -> std::result::Result<Import, Failure> {
     }
     let current = current().map_err(Failure::Unchanged)?;
     let observation = observe().map_err(Failure::Unchanged)?;
-    match decide(current, &observation.labels, &observation.hazards.images) {
+    match decide(current, &observation.labels, &observation.images) {
         Decision::NotNeeded => {
             let active = observation
                 .labels
@@ -638,51 +626,44 @@ pub(crate) fn binding() -> Result<(Option<u32>, Option<BTreeSet<String>>)> {
     }
 }
 
-fn observe_hazards() -> Result<Hazards> {
-    Ok(hazards(&device::observe_landscape()?.blockdevices))
+fn observe_images() -> Result<Vec<String>> {
+    Ok(hibernation_images(
+        &device::observe_landscape()?.blockdevices,
+    ))
 }
 
 /// Refuse a write while a hibernation image is present: resuming it later
 /// would damage every pool written since. Checked before every explicit
 /// writable action: Menu actions, restore and deploy.
 pub(crate) fn require_no_image() -> Result<()> {
-    require_none(&observe_hazards()?)
+    require_none(&observe_images()?)
 }
 
-pub(super) fn require_none(hazards: &Hazards) -> Result<()> {
-    if hazards.images.is_empty() {
+pub(super) fn require_none(images: &[String]) -> Result<()> {
+    if images.is_empty() {
         return Ok(());
     }
     Err(refuse(format!(
         "a hibernation image is on {}; resuming it after a pool write would damage the pool; resolve it from the shell (resume it, or mkswap the device), then rescan",
-        listing(&hazards.images)
+        listing(images)
     )))
 }
 
 /// Why the countdown must stay off now, rechecked when it would start.
 pub(crate) fn countdown_refusal() -> Option<String> {
-    let hazards = match observe_hazards() {
-        Ok(hazards) => hazards,
+    let images = match observe_images() {
+        Ok(images) => images,
         Err(error) => return Some(format!("the devices are unreadable: {error}")),
     };
-    countdown_refusal_with(&hazards, adopted().as_ref())
+    countdown_refusal_with(&images, adopted().as_ref())
 }
 
 pub(super) fn countdown_refusal_with(
-    hazards: &Hazards,
+    images: &[String],
     adoption: Option<&Adoption>,
 ) -> Option<String> {
-    if !hazards.images.is_empty() {
-        return Some(format!(
-            "a hibernation image is on {}",
-            listing(&hazards.images)
-        ));
-    }
-    if !hazards.unexamined.is_empty() {
-        return Some(format!(
-            "{} could hide a hibernation image",
-            listing(&hazards.unexamined)
-        ));
+    if !images.is_empty() {
+        return Some(format!("a hibernation image is on {}", listing(images)));
     }
     adoption.and_then(|adoption| adoption.autoboot_refusal.clone())
 }
@@ -856,12 +837,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hibernation_hazards_include_swapfile_filesystems_and_opaque_volumes() {
-        let block = |path: &str, fstype: Option<&str>, children: Vec<Block>| Block {
+    fn block(path: &str, kind: &str, fstype: Option<&str>, children: Vec<Block>) -> Block {
+        Block {
             path: path.into(),
             device_number: "8:0".into(),
-            kind: "part".into(),
+            kind: kind.into(),
             size: 1,
             logical_sector: 512,
             physical_sector: 512,
@@ -877,40 +857,67 @@ mod tests {
             ptuuid: None,
             mountpoints: Vec::new(),
             children,
-        };
-        let rows = [block(
-            "/dev/sda",
-            None,
-            vec![
-                block("/dev/sda1", Some("vfat"), vec![]),
-                block("/dev/sda2", Some("swap"), vec![]),
-                block("/dev/sda3", Some("swsuspend"), vec![]),
-                block("/dev/sda4", Some("zfs_member"), vec![]),
-                block("/dev/sda5", Some("ext4"), vec![]),
-                block(
-                    "/dev/sda6",
-                    Some("crypto_LUKS"),
-                    vec![block("/dev/dm-0", Some("xfs"), vec![])],
-                ),
-            ],
-        )];
-        let found = hazards(&rows);
-        assert_eq!(found.images, ["/dev/sda3"]);
-        assert_eq!(found.unexamined, ["/dev/sda5", "/dev/sda6", "/dev/dm-0"]);
-        let error = require_none(&found).unwrap_err().to_string();
-        assert!(
-            error.contains("hibernation image is on /dev/sda3"),
-            "{error}"
-        );
-        require_none(&Hazards {
-            unexamined: found.unexamined.clone(),
-            ..Hazards::default()
-        })
-        .unwrap();
+        }
     }
 
     #[test]
-    fn the_countdown_needs_no_hazard_and_an_adoption_that_permits_it() {
+    fn only_a_rewritten_swap_signature_is_a_hibernation_image() {
+        let part = |path, fstype, children| block(path, "part", fstype, children);
+        let rows = [block(
+            "/dev/sda",
+            "disk",
+            None,
+            vec![
+                part("/dev/sda1", Some("vfat"), vec![]),
+                part("/dev/sda2", Some("swap"), vec![]),
+                part("/dev/sda3", Some("swsuspend"), vec![]),
+                part("/dev/sda4", Some("zfs_member"), vec![]),
+                // Filesystems that could hold a swapfile, and volumes the
+                // Menu cannot open, are no evidence of an image.
+                part("/dev/sda5", Some("ext4"), vec![]),
+                part("/dev/sda6", Some("xfs"), vec![]),
+                part("/dev/sda7", Some("btrfs"), vec![]),
+                part("/dev/sda8", Some("LVM2_member"), vec![]),
+                part("/dev/sda9", Some("linux_raid_member"), vec![]),
+                part(
+                    "/dev/sda10",
+                    Some("crypto_LUKS"),
+                    vec![block("/dev/dm-0", "crypt", Some("swsuspend"), vec![])],
+                ),
+            ],
+        )];
+        // An image inside an opened volume is still an image.
+        let found = hibernation_images(&rows);
+        assert_eq!(found, ["/dev/sda3", "/dev/dm-0"]);
+        let error = require_none(&found).unwrap_err().to_string();
+        assert!(
+            error.contains("hibernation image is on /dev/sda3, /dev/dm-0"),
+            "{error}"
+        );
+        require_none(&[]).unwrap();
+    }
+
+    #[test]
+    fn a_stale_ext4_signature_on_a_gpt_disk_is_no_image() {
+        // The desktop's first disk: a stale ext4 superblock in LBA 0 of a GPT
+        // disk whose first partition is a pool member.
+        let mut desktop = block(
+            "/dev/nvme0n1",
+            "disk",
+            Some("ext4"),
+            vec![
+                block("/dev/nvme0n1p1", "part", Some("zfs_member"), vec![]),
+                block("/dev/nvme0n1p9", "part", None, vec![]),
+            ],
+        );
+        desktop.ptuuid = Some("0c5c2a4e-0000-4000-8000-000000000001".into());
+        let images = hibernation_images(std::slice::from_ref(&desktop));
+        assert!(images.is_empty());
+        assert_eq!(countdown_refusal_with(&images, None), None);
+    }
+
+    #[test]
+    fn the_countdown_needs_no_image_and_an_adoption_that_permits_it() {
         let adoption = Adoption {
             hostid: "0174627a".into(),
             source: "the labels of its active pools".into(),
@@ -918,33 +925,18 @@ mod tests {
             pool_guids: vec!["1".into()],
             autoboot_refusal: None,
         };
-        let none = Hazards::default();
-        assert_eq!(countdown_refusal_with(&none, None), None);
-        assert_eq!(countdown_refusal_with(&none, Some(&adoption)), None);
-        let image = Hazards {
-            images: vec!["/dev/sda3".into()],
-            ..Hazards::default()
-        };
-        assert!(
-            countdown_refusal_with(&image, None)
-                .unwrap()
-                .contains("/dev/sda3")
-        );
-        let unseen = Hazards {
-            unexamined: vec!["/dev/sda5".into()],
-            ..Hazards::default()
-        };
-        assert!(
-            countdown_refusal_with(&unseen, None)
-                .unwrap()
-                .contains("/dev/sda5 could hide")
+        assert_eq!(countdown_refusal_with(&[], None), None);
+        assert_eq!(countdown_refusal_with(&[], Some(&adoption)), None);
+        assert_eq!(
+            countdown_refusal_with(&["/dev/sda3".into()], Some(&adoption)).as_deref(),
+            Some("a hibernation image is on /dev/sda3")
         );
         let remote = Adoption {
             autoboot_refusal: Some("pool rpool is on a usb disk".into()),
             ..adoption
         };
         assert_eq!(
-            countdown_refusal_with(&none, Some(&remote)).as_deref(),
+            countdown_refusal_with(&[], Some(&remote)).as_deref(),
             Some("pool rpool is on a usb disk")
         );
     }

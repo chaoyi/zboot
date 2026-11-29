@@ -34,7 +34,7 @@ use zfs_tools::engine::{
     escape_display as escape, hold,
     intent::{self, Intent},
     management::{self, Endpoint},
-    operation::{DatasetRef, SnapshotScope},
+    operation::{DatasetRef, PeerNotSeen, SnapshotScope},
     state::NativeState,
 };
 
@@ -53,6 +53,11 @@ pub struct ForkPlan {
     pub canmount: String,
     /// The source's `volmode`, given back to the fork after inert staging.
     pub volmode: String,
+    /// The source's pair, when its peer's pool was not imported, so the pair
+    /// was not checked. A fork that captures then snapshots first, as
+    /// `snapshot` would, and forks that snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_not_seen: Option<PeerNotSeen>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -203,11 +208,19 @@ fn plan_fork(
     }
     let source = dataset(&state, root)?;
     require_boot_environment(&state, source)?;
-    forkable(&state, root)?;
-    crate::boot_environment::admit(&state, root).map_err(|error| match error {
-        crate::menu::RecoveryError::Native(error) => error,
-        error => refuse(error.to_string()),
-    })?;
+    // A fork only adds a clone on this side, so a working copy is forked
+    // with its peer's pool not imported, on this side's evidence, as
+    // `snapshot` takes it ([why](DESIGN.md#pairs)). With the peer present
+    // this is the pair's whole validation.
+    forkable(&state, root, true)?;
+    let (scope, _) =
+        crate::boot_environment::admit_allowing_absent_peer(&state, root).map_err(|error| {
+            match error {
+                crate::menu::RecoveryError::Native(error) => error,
+                error => refuse(error.to_string()),
+            }
+        })?;
+    let peer_not_seen = scope.peers_not_seen().first().cloned();
     rename_crypto(source, parent_dataset)?;
     let boundary = match label {
         Some(label) => {
@@ -226,7 +239,7 @@ fn plan_fork(
             }
         }
         None => {
-            capture_scope(&state, &endpoint(source))?;
+            capture_scope(&state, &endpoint(source), peer_not_seen.is_some())?;
             ForkBoundary::Capture
         }
     };
@@ -247,6 +260,7 @@ fn plan_fork(
             .ok_or_else(|| refuse("source volmode is unknown"))?
             .value
             .clone(),
+        peer_not_seen,
     })
 }
 
@@ -436,6 +450,26 @@ fn execute_at_with(
     now: std::time::SystemTime,
     dialogue: &mut dyn Write,
 ) -> Result<ForkOutcome, Error> {
+    let record = record_for(backend, plan, now)?;
+    if matches!(plan.boundary, ForkBoundary::Capture) && plan.peer_not_seen.is_some() {
+        // The fork of the snapshot records it as found, not as a capture;
+        // that form must fit too, before any effect.
+        let mut found = record.clone();
+        found.state.capture = false;
+        fits(&found)?;
+        return capture_first(backend, plan, &record.state.snapshot, now, dialogue);
+    }
+    bounded(backend, &record)?;
+    start(backend, record, dialogue)
+}
+
+/// Plan again under the lock, refuse a plan that changed, and build the
+/// fork's record, refused before any effect if it could outgrow its property.
+fn record_for(
+    backend: &mut impl Backend,
+    plan: &ForkPlan,
+    now: std::time::SystemTime,
+) -> Result<Intent<State>, Error> {
     let fresh = match &plan.boundary {
         ForkBoundary::Snapshot { snapshot, .. } => plan_with(
             backend,
@@ -452,7 +486,7 @@ fn execute_at_with(
         ForkBoundary::Snapshot { snapshot, origin } => (snapshot.clone(), Some(origin.clone())),
         ForkBoundary::Capture => (super::snapshot_name("zboot", now), None),
     };
-    let mut record = Intent::new(
+    let record = Intent::new(
         id.clone(),
         KIND,
         State {
@@ -476,9 +510,15 @@ fn execute_at_with(
         },
     );
     fits(&record)?;
+    Ok(record)
+}
+
+/// The boundary just before the record begins: a capture's name is still
+/// free, or the existing snapshot is still the one planned.
+fn bounded(backend: &mut impl Backend, record: &Intent<State>) -> Result<(), Error> {
     let state = backend.observe()?;
     if record.state.capture {
-        capture_scope(&state, &record.state.source)?;
+        capture_scope(&state, &record.state.source, false)?;
         let name = format!("{}@{}", record.state.source.name, record.state.snapshot);
         zfs_tools::engine::validate_snapshot_name(&name)?;
         if snapshot(snapshots(&state)?, &name).is_some() {
@@ -487,10 +527,71 @@ fn execute_at_with(
     } else if origin(&state, &record.state).is_err() {
         return Err(refuse("the fork boundary changed before its intent"));
     }
+    Ok(())
+}
+
+/// Record the fork and run it; from here a stop names the operation.
+fn start(
+    backend: &mut impl Backend,
+    mut record: Intent<State>,
+    dialogue: &mut dyn Write,
+) -> Result<ForkOutcome, Error> {
+    let id = record.id.clone();
     begin(backend, &record.state.pool.clone(), &record, dialogue)?;
     run(backend, &mut record)
         .map(|outcome| say(dialogue, outcome))
         .map_err(|e| stopped(&id, e))
+}
+
+/// A fork that captures while its source's peer is away: the fork's own
+/// operation record would read, on this side's evidence, as a pair verb
+/// under way ([`management::ownership_allowing_absent_peer`]), so the
+/// snapshot is taken first, as `zboot snapshot` takes it, and the fork is of
+/// that existing snapshot. A cut between the two leaves only the snapshot,
+/// and a refusal between them says so.
+fn capture_first(
+    backend: &mut impl Backend,
+    plan: &ForkPlan,
+    label: &str,
+    now: std::time::SystemTime,
+    dialogue: &mut dyn Write,
+) -> Result<ForkOutcome, Error> {
+    let name = format!("{}@{label}", plan.source.name);
+    zfs_tools::engine::validate_snapshot_name(&name)?;
+    let state = backend.observe()?;
+    if snapshot(snapshots(&state)?, &name).is_some() {
+        return Err(refuse(format!("capture name already exists: {name}")));
+    }
+    let scope = capture_scope(&state, &plan.source, true)?;
+    let outcome =
+        capture::capture_prepared_with(&scope, label, &new_id(), &mut CaptureAdapter(backend))?;
+    if outcome.status() != zfs_tools::CaptureStatus::Complete || !outcome.missing().is_empty() {
+        return Err(refuse(format!(
+            "fork capture is incomplete or uncertain: {:?}",
+            outcome.detail()
+        )));
+    }
+    let _ = writeln!(dialogue, "took {}; forking it", escape(&name));
+    let stays = |error| taken(&name, &plan.destination, error);
+    let then = plan_with(backend, &name, &plan.destination).map_err(stays)?;
+    let then = with_boot(backend, then, plan.boot).map_err(stays)?;
+    let record = record_for(backend, &then, now).map_err(stays)?;
+    bounded(backend, &record).map_err(stays)?;
+    start(backend, record, dialogue)
+}
+
+/// A refusal after `capture_first` took its snapshot and before the fork's
+/// record: the snapshot stays, so the refusal says how to fork it, and
+/// never that nothing changed.
+fn taken(name: &str, destination: &str, error: Error) -> Error {
+    let error = error.to_string();
+    let error = error.strip_suffix("; nothing changed").unwrap_or(&error);
+    refuse(format!(
+        "{error}; {} was taken and stays: fork it with `zboot fork {} {}`",
+        escape(name),
+        escape(name),
+        escape(destination)
+    ))
 }
 
 /// Say what a finished fork leaves for review; the outcome carries it too.
@@ -516,8 +617,19 @@ fn checkpoint(
 }
 
 /// The capture scope: exactly the planned source, which has no children.
-fn capture_scope(state: &NativeState, source: &Endpoint) -> Result<SnapshotScope, Error> {
-    let scope = SnapshotScope::plan(
+/// `away` admits a working copy whose peer's pool is not imported, as
+/// `snapshot` does; only a capture before the fork's record asks for it.
+fn capture_scope(
+    state: &NativeState,
+    source: &Endpoint,
+    away: bool,
+) -> Result<SnapshotScope, Error> {
+    let plan = if away {
+        SnapshotScope::plan_allowing_absent_peers
+    } else {
+        SnapshotScope::plan
+    };
+    let scope = plan(
         &state.inspection,
         &state.dataset_properties,
         &state.pool_properties,
@@ -562,12 +674,12 @@ fn ensure_capture(backend: &mut impl Backend, record: &mut Intent<State>) -> Res
     let source = record.state.source.clone();
     let name = format!("{}@{}", source.name, record.state.snapshot);
     let state = backend.observe()?;
-    let scope = capture_scope(&state, &source)?;
+    let scope = capture_scope(&state, &source, false)?;
     if snapshot(snapshots(&state)?, &name).is_none() {
         // A resumed capture snapshots the source as it is now, so it must
         // still be an unpaired boot environment.
         require_boot_environment(&state, dataset(&state, &source.name)?)?;
-        forkable(&state, &source.name)?;
+        forkable(&state, &source.name, false)?;
         let outcome = capture::capture_prepared_with(
             &scope,
             &record.state.snapshot,
@@ -1259,8 +1371,15 @@ fn abandon_fork(
 /// A fork's source is unpaired or a pair's working copy. The clone stays
 /// with the working copy, which only sends; a fenced copy receives every
 /// sync, and a clone of its snapshots would block or be lost with them.
-fn forkable(state: &NativeState, name: &str) -> Result<(), Error> {
-    match zfs_tools::engine::management::ownership(state, name)? {
+/// With `absent_peer`, a working copy whose peer's pool is not imported is
+/// judged on its own side, as `snapshot` judges it.
+fn forkable(state: &NativeState, name: &str, absent_peer: bool) -> Result<(), Error> {
+    let ownership = if absent_peer {
+        management::ownership_allowing_absent_peer(state, name)?.0
+    } else {
+        management::ownership(state, name)?
+    };
+    match ownership {
         zfs_tools::engine::management::Ownership::Unpaired => Ok(()),
         // A working copy that carries zboot's fence is being switched by
         // `primary`, which binds clones only when it plans.
@@ -2385,6 +2504,281 @@ mod tests {
                 assert_eq!(storage(&f), before);
             }
         }
+    }
+
+    /// `a/BE/root` paired with `b/copy`, in `role`; `b/copy` is fenced.
+    fn paired(role: management::Role) -> Fake {
+        let mut f = fixture();
+        f.create("b/copy");
+        let endpoint = |f: &Fake, name: &str| management::Endpoint {
+            name: name.into(),
+            identity: f.identity(name),
+        };
+        let record = management::PairRecord {
+            schema_version: 1,
+            pair_id: "11111111-1111-4111-8111-111111111111".into(),
+            endpoint: endpoint(&f, "a/BE/root"),
+            peer: endpoint(&f, "b/copy"),
+            role,
+        };
+        let encoded = record.encode().unwrap();
+        f.set("a/BE/root", management::PAIR_PROPERTY, &encoded);
+        let encoded = record.counterpart().encode().unwrap();
+        f.set("b/copy", management::PAIR_PROPERTY, &encoded);
+        f.set("b/copy", "readonly", "on");
+        f.set("b/copy", "canmount", "noauto");
+        f
+    }
+    /// The pool `b`, the peer's, not imported.
+    fn export(f: &mut Fake) {
+        f.pools.remove("b");
+        f.datasets.retain(|name, _| pool_of(name) != "b");
+        f.snapshots.retain(|name, _| pool_of(name) != "b");
+    }
+
+    /// The peer's pool not imported: a fork of an existing snapshot of the
+    /// working copy is made and noted, and the Menu boots it, being
+    /// unpaired; a fence, an operation record or saved placement on the
+    /// working copy's side, and the copy's record refuse.
+    #[test]
+    fn a_working_copy_is_forked_from_a_snapshot_while_its_peers_pool_is_not_imported() {
+        use management::Role;
+        let mut f = paired(Role::Primary);
+        let plan = plan_with(&mut f, "a/BE/root@base", "a/BE/next").unwrap();
+        assert_eq!(plan.peer_not_seen, None);
+        export(&mut f);
+        let plan = plan_with(&mut f, "a/BE/root@base", "a/BE/next").unwrap();
+        assert_eq!(
+            plan.peer_not_seen,
+            Some(PeerNotSeen {
+                working_copy: "a/BE/root".into(),
+                peer: "b/copy".into(),
+            })
+        );
+        let plan = with_boot(&mut f, plan, true).unwrap();
+        let outcome = execute_with(&mut f, &plan, &mut std::io::sink()).unwrap();
+        assert!(outcome.complete && outcome.boot_once);
+        let state = f.state().unwrap();
+        assert_eq!(
+            management::ownership(&state, "a/BE/next").unwrap(),
+            management::Ownership::Unpaired
+        );
+        let candidates = crate::menu::inventory::candidates(&state);
+        let candidate = |name: &str| candidates.iter().find(|c| c.dataset == name).unwrap();
+        let fork = candidate("a/BE/next");
+        assert!(fork.refusal.is_none() && fork.once, "{fork:?}");
+        let refusal = candidate("a/BE/root").refusal.clone().unwrap_or_default();
+        assert!(
+            refusal.contains("peer unavailable for ownership validation: b/copy"),
+            "{refusal}"
+        );
+
+        // Still refused without the peer: a working copy fenced by a
+        // `primary` under way, and the pair's copy.
+        let mut f = paired(Role::Primary);
+        export(&mut f);
+        f.set("a/BE/root", "readonly", "on");
+        let error = plan_with(&mut f, "a/BE/root@base", "a/BE/next")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fenced while its pair switches"), "{error}");
+        // An operation record on the working copy's pool, and a placement
+        // saved on it, may be a pair verb's the peer would show.
+        let mut f = paired(Role::Primary);
+        export(&mut f);
+        f.set("a", management::OPERATION_PROPERTY, "{}");
+        let error = plan_with(&mut f, "a/BE/root@base", "a/BE/next")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("pool a records an unfinished operation"),
+            "{error}"
+        );
+        let mut f = paired(Role::Primary);
+        export(&mut f);
+        let state = f.state().unwrap();
+        let placement = management::Placement::from_dataset(dataset(&state, "a/BE/root").unwrap());
+        f.set(
+            "a/BE/root",
+            management::PLACEMENT_PROPERTY,
+            &placement.encode().unwrap(),
+        );
+        let error = plan_with(&mut f, "a/BE/root@base", "a/BE/next")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a/BE/root keeps a saved placement"),
+            "{error}"
+        );
+        let mut f = paired(Role::Secondary);
+        export(&mut f);
+        let error = plan_with(&mut f, "a/BE/root@base", "a/BE/next")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a/BE/root is the copy a pair keeps of b/copy"),
+            "{error}"
+        );
+    }
+
+    /// The peer's pool not imported, `fork NAME` of the running working
+    /// copy takes its snapshot first, as `snapshot` would, then forks that
+    /// snapshot under its own record; with the peer present the capture is
+    /// under the record, as before. A cut between the two leaves the
+    /// snapshot and no record, and the fork runs again.
+    #[test]
+    fn a_working_copy_whose_peer_is_away_is_snapshotted_before_its_fork_records() {
+        use management::Role;
+        let taken = format!(
+            "a/BE/root@{}",
+            super::super::snapshot_name("zboot", capture_time())
+        );
+        let first = |f: &Fake, line: &str| f.log.iter().position(|l| l.starts_with(line)).unwrap();
+        let mut f = paired(Role::Primary);
+        f.running = Some("a/BE/root".into());
+        let outcome = fork_running(&mut f).unwrap();
+        assert!(
+            outcome.complete && outcome.source_snapshot == taken,
+            "{outcome:?}"
+        );
+        assert!(
+            first(&f, "record ") < first(&f, "Snapshot {"),
+            "{:?}",
+            f.log
+        );
+
+        let mut f = paired(Role::Primary);
+        export(&mut f);
+        f.running = Some("a/BE/root".into());
+        let plan = plan_running_with(&mut f, "a/BE/root", "a/BE/next").unwrap();
+        assert_eq!(plan.boundary, ForkBoundary::Capture);
+        assert_eq!(
+            plan.peer_not_seen,
+            Some(PeerNotSeen {
+                working_copy: "a/BE/root".into(),
+                peer: "b/copy".into(),
+            })
+        );
+        let plan = with_boot(&mut f, plan, true).unwrap();
+        let mut said = Vec::new();
+        let outcome = execute_at_with(&mut f, &plan, capture_time(), &mut said).unwrap();
+        assert!(
+            outcome.complete && outcome.boot_once && outcome.source_snapshot == taken,
+            "{outcome:?}"
+        );
+        assert!(
+            first(&f, "Snapshot {") < first(&f, "record "),
+            "{:?}",
+            f.log
+        );
+        let said = String::from_utf8(said).unwrap();
+        assert!(
+            said.contains(&format!("took {taken}; forking it")),
+            "{said}"
+        );
+        assert!(record(&mut f).is_none());
+        let state = f.state().unwrap();
+        assert_eq!(
+            management::ownership(&state, "a/BE/next").unwrap(),
+            management::Ownership::Unpaired
+        );
+
+        // Cut once the snapshot is taken, before the fork's record.
+        let mut f = paired(Role::Primary);
+        export(&mut f);
+        f.running = Some("a/BE/root".into());
+        let plan = plan_running_with(&mut f, "a/BE/root", "a/BE/next").unwrap();
+        f.cut = Some((f.writes + 1, true));
+        assert!(execute_at_with(&mut f, &plan, capture_time(), &mut std::io::sink()).is_err());
+        f.revive();
+        assert!(
+            f.log.last().unwrap().starts_with("Snapshot {"),
+            "{:?}",
+            f.log
+        );
+        assert!(f.snapshots.contains_key(&taken));
+        assert!(record(&mut f).is_none());
+        assert!(!f.datasets.contains_key("a/BE/next"));
+        // Run again within the same second, the name is taken: nothing is
+        // written. A second later the fork completes, and the first
+        // snapshot stays.
+        let writes = f.writes;
+        let error = execute_at_with(&mut f, &plan, capture_time(), &mut std::io::sink())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("capture name already exists"), "{error}");
+        assert_eq!(f.writes, writes);
+        let later = capture_time() + std::time::Duration::from_secs(1);
+        let outcome = execute_at_with(&mut f, &plan, later, &mut std::io::sink()).unwrap();
+        assert!(
+            outcome.complete && outcome.source_snapshot != taken,
+            "{outcome:?}"
+        );
+        assert!(f.snapshots.contains_key(&taken));
+        assert!(record(&mut f).is_none());
+    }
+
+    /// Without the peer, a refusal once `fork NAME` has taken its
+    /// snapshot, before the fork's record, says that the snapshot stays and
+    /// how to fork it, never that nothing changed; that fork then runs. A
+    /// refusal before the snapshot leaves none, and a record that could not
+    /// fit is refused before any effect.
+    #[test]
+    fn a_refusal_after_the_capture_without_the_peer_says_the_snapshot_stays() {
+        let taken = format!(
+            "a/BE/root@{}",
+            super::super::snapshot_name("zboot", capture_time())
+        );
+        let away = || {
+            let mut f = paired(management::Role::Primary);
+            export(&mut f);
+            f.running = Some("a/BE/root".into());
+            f
+        };
+        let mut clean = away();
+        let plan = plan_running_with(&mut clean, "a/BE/root", "a/BE/next").unwrap();
+        let planned = clean.observations;
+        execute_at_with(&mut clean, &plan, capture_time(), &mut std::io::sink()).unwrap();
+        let mut stays = 0;
+        for n in planned + 1..=clean.observations {
+            let mut f = away();
+            let plan = plan_running_with(&mut f, "a/BE/root", "a/BE/next").unwrap();
+            let change = ("a/BE/root".into(), "zboot:cmdline".into(), "changed".into());
+            f.observe_changes.insert(n, change);
+            let Err(error) = execute_at_with(&mut f, &plan, capture_time(), &mut std::io::sink())
+            else {
+                continue;
+            };
+            let error = error.to_string();
+            match (f.snapshots.contains_key(&taken), record(&mut f).is_some()) {
+                (false, _) => assert!(!error.contains("was taken"), "{n}: {error}"),
+                (true, false) => {
+                    let advice = format!(
+                        "{taken} was taken and stays: fork it with `zboot fork {taken} a/BE/next`"
+                    );
+                    assert!(
+                        error.contains(&advice) && !error.contains("nothing changed"),
+                        "{n}: {error}"
+                    );
+                    stays += 1;
+                    let plan = plan_with(&mut f, &taken, "a/BE/next").unwrap();
+                    let outcome = execute_with(&mut f, &plan, &mut std::io::sink()).unwrap();
+                    assert!(outcome.complete && outcome.source_snapshot == taken);
+                }
+                (true, true) => assert!(error.contains("stopped"), "{n}: {error}"),
+            }
+        }
+        assert!(stays > 0);
+
+        let mut f = away();
+        f.set("a/BE/root", "zboot:cmdline", &"x".repeat(7000));
+        let plan = plan_running_with(&mut f, "a/BE/root", "a/BE/next").unwrap();
+        let error = execute_at_with(&mut f, &plan, capture_time(), &mut std::io::sink())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("byte limit; nothing changed"), "{error}");
+        assert_eq!(f.writes, 0);
+        assert!(!f.snapshots.contains_key(&taken));
     }
 
     #[test]

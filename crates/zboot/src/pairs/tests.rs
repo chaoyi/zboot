@@ -339,6 +339,9 @@ impl TransferBackend for World {
     fn stream(&mut self, r: &LeafStream) -> Result<StreamOutcome, Error> {
         self.t.stream(r)
     }
+    fn estimate(&mut self, _: &LeafStream) -> Option<u64> {
+        Some(3 << 30)
+    }
     fn wrapping(&mut self, root: &Endpoint) -> Result<crate::transfer::Wrapping, Error> {
         self.t.wrapping(root)
     }
@@ -991,6 +994,75 @@ fn sync_of_a_pair_root_follows_the_working_copy() {
     assert_eq!(entries.len(), 1);
     assert!(entries[0].result.as_ref().unwrap().bootstrapped.is_none());
     assert!(synced(&mut w));
+}
+
+/// `zboot snapshot` takes the working copy while the copy's pool is exported;
+/// to the next sync that snapshot is one more since the anchor, sent as any
+/// other, and the pair stays whole.
+#[test]
+fn a_snapshot_taken_while_the_copy_was_away_goes_with_the_next_sync() {
+    use zfs_tools::engine::{capture, operation::SnapshotScope};
+    let mut w = changed();
+    let home = w.clone();
+    w.export("b");
+    let state = w.state();
+    let scope = SnapshotScope::plan_allowing_absent_peers(
+        &state.inspection,
+        &state.dataset_properties,
+        &state.pool_properties,
+        &["a/data".into()],
+    )
+    .unwrap();
+    assert_eq!(scope.peers_not_seen().len(), 1);
+    let outcome = capture::capture_prepared_with(&scope, "away", RERUN, &mut w).unwrap();
+    assert_eq!(outcome.status(), zfs_tools::CaptureStatus::Complete);
+    let away = *w.guids("a/data").last().unwrap();
+    // b's pool is imported again.
+    let returning: Vec<_> = home
+        .t
+        .native
+        .members
+        .iter()
+        .filter(|m| history::contains_dataset("b", &m.endpoint.name))
+        .cloned()
+        .collect();
+    w.n().members.extend(returning);
+    let entries = sync_with(&SyncTarget::Pair("a/data".into()), &mut w).unwrap();
+    assert!(entries[0].error.is_none(), "{:?}", entries[0].error);
+    assert!(w.guids("b/data").contains(&away));
+    assert!(synced(&mut w));
+    check_pair(&mut w);
+}
+
+/// A sync names its transfer's phases, the stream with its estimated size;
+/// a new copy is sent in full, then recorded as the copy.
+#[test]
+fn a_sync_names_each_phase_as_it_begins() {
+    let mut w = changed();
+    crate::output::take_phases();
+    sync::sync_one(&sync_request(), OP, &[], &mut w).unwrap();
+    assert_phases(
+        &crate::output::take_phases(),
+        &[
+            "holding a/data's snapshots for the transfer",
+            "fencing b/data to receive",
+            "sending a/data@",
+            "verifying b/data",
+            "recording b/data as a/data's copy",
+            "releasing the holds on a/data's snapshots",
+        ],
+    );
+    let mut w = World::new(true);
+    crate::output::take_phases();
+    sync::sync_one(&sync_request(), OP, &[], &mut w).unwrap();
+    let phases = crate::output::take_phases();
+    assert!(
+        phases.iter().any(|line| line.starts_with("sending a/data@")
+            && line.contains(" to b")
+            && !line.contains("incremental")
+            && line.ends_with("(about 3.0 GiB)")),
+        "{phases:#?}"
+    );
 }
 
 #[test]
@@ -1872,6 +1944,35 @@ fn a_clone_of_the_working_copy_syncs_and_one_of_the_copy_refuses() {
     assert_eq!(w.effects(), effects);
 }
 
+/// `primary` between two present sides refuses a pair with a fork, as
+/// before, and names each fork with its way on.
+#[test]
+fn primary_names_the_forks_that_stop_a_switch() {
+    let mut w = synced_once();
+    let origin = format!("a/data@{}", boundaries(&w, "a/data")[0]);
+    w.n().clones.insert(origin, "a/fork".into());
+    let effects = w.effects();
+    let error = primary_plan_with(&w.state(), "b/data", &mut w)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("a/fork is a fork of the pair's snapshots, so the pair cannot switch")
+            && error.contains("`zboot drop a/fork`")
+            && error.contains("`zboot unpair`"),
+        "{error}"
+    );
+    assert_eq!(w.effects(), effects);
+    let origin = format!("b/data@{}", boundaries(&w, "b/data")[0]);
+    w.n().clones.insert(origin, "b/fork".into());
+    let error = primary_plan_with(&w.state(), "b/data", &mut w)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("a/fork, b/fork are forks of the pair's snapshots"),
+        "{error}"
+    );
+}
+
 /// After `primary`, zboot's older boundary snapshots carry their capture
 /// marker on the side that is now the copy; they are still zboot's own.
 #[test]
@@ -2082,6 +2183,99 @@ fn primary_catches_up_a_clean_secondary_without_loss_through_every_cut() {
             let a = w.guids("a/data");
             assert!(w.guids("b/data").ends_with(&a[a.len() - 1..]));
         },
+    );
+}
+
+/// Each phase line starts with its prefix, in this order, and none is left.
+fn assert_phases(phases: &[String], prefixes: &[&str]) {
+    assert_eq!(phases.len(), prefixes.len(), "{phases:#?}");
+    for (line, prefix) in phases.iter().zip(prefixes) {
+        assert!(
+            line.starts_with(prefix),
+            "{line:?} is not {prefix:?}: {phases:#?}"
+        );
+    }
+}
+
+/// On the desktop a switch was minutes of silence: it now names each phase
+/// as it begins, the transfer with its estimated size.
+#[test]
+fn a_catch_up_names_each_phase_as_it_begins() {
+    let mut w = changed();
+    crate::output::take_phases();
+    primary_now(&mut w, "b/data").unwrap();
+    assert_phases(
+        &crate::output::take_phases(),
+        &[
+            "fencing a/data, the primary until now",
+            "capturing a/data@zboot_primary_",
+            "catching up b/data from a/data",
+            "holding a/data's snapshots for the transfer",
+            "fencing b/data to receive",
+            "sending a/data@zboot_primary_",
+            "verifying b/data",
+            "recording b/data as a/data's copy",
+            "releasing the holds on a/data's snapshots",
+            "swapping roles: b/data becomes the primary, a/data its copy",
+            "activating b/data",
+            "cleaning up the saved placements",
+            "closing the operation record",
+        ],
+    );
+}
+
+/// The transfer's line carries the size `zfs send -n -P` estimates, and a
+/// boot environment's switch names the boot default it moves.
+#[test]
+fn a_switch_names_the_transfer_size_and_the_boot_default() {
+    let mut w = World::new(false);
+    boot(&mut w, "a/data");
+    boot(&mut w, "b/data");
+    w.bootfs.insert("a".into(), "a/data".into());
+    link::pair_with(&pair_request(), ID, &mut w).unwrap();
+    crate::output::take_phases();
+    assert!(primary_now(&mut w, "b/data").unwrap().complete());
+    let phases = crate::output::take_phases();
+    let sending: Vec<_> = phases
+        .iter()
+        .filter(|l| l.starts_with("sending "))
+        .collect();
+    assert!(
+        !sending.is_empty() && sending.iter().all(|l| l.ends_with(" (about 3.0 GiB)")),
+        "{phases:#?}"
+    );
+    assert_eq!(
+        phases[phases.len() - 3..],
+        [
+            "cleaning up the saved placements",
+            "moving the boot default to b/data",
+            "closing the operation record",
+        ],
+        "{phases:#?}"
+    );
+}
+
+/// A takeover rolls the old primary back instead of capturing and sending.
+#[test]
+fn a_takeover_names_its_roll_back() {
+    let mut w = paired();
+    w.diverge("a/data", 900);
+    w.diverge("b/data", 901);
+    let state = w.state();
+    let plan = primary_plan_with(&state, "b/data", &mut w).unwrap();
+    assert_eq!(plan.mode, PrimaryMode::Takeover);
+    crate::output::take_phases();
+    primary_with(&plan, w.op, &mut w).unwrap();
+    assert_phases(
+        &crate::output::take_phases(),
+        &[
+            "fencing a/data, the primary until now",
+            "rolling a/data back to its common snapshots with b/data",
+            "swapping roles: b/data becomes the primary, a/data its copy",
+            "activating b/data",
+            "cleaning up the saved placements",
+            "closing the operation record",
+        ],
     );
 }
 

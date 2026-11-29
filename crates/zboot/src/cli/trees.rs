@@ -97,6 +97,9 @@ pub(super) fn fork_command(
     inv: &mut Invocation,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::tree::fork;
+    // As for `snapshot`: the dry run and the fork say alike, once, that the
+    // source's peer was not seen.
+    let noted = std::cell::Cell::new(false);
     let Some(plan) = lossless(
         inv,
         dry_run,
@@ -106,7 +109,11 @@ pub(super) fn fork_command(
             } else {
                 fork::plan_running(&source, &destination)?
             };
-            Ok(fork::with_boot(&mut crate::tree::Native, plan, boot)?)
+            let plan = fork::with_boot(&mut crate::tree::Native, plan, boot)?;
+            if let Some(line) = fork_note_once(&noted, &plan) {
+                eprintln!("zboot: {line}");
+            }
+            Ok(plan)
         },
         fork::describe,
     )?
@@ -309,7 +316,9 @@ pub(super) fn snapshot_plan(
     groups
         .into_iter()
         .map(|(name, roots)| {
-            let scope = zfs_tools::engine::operation::SnapshotScope::plan(
+            // A pair's working copy is snapshotted with its peer's pool not
+            // imported, on its own side's evidence ([why](DESIGN.md#pairs)).
+            let scope = zfs_tools::engine::operation::SnapshotScope::plan_allowing_absent_peers(
                 &state.inspection,
                 &state.dataset_properties,
                 &state.pool_properties,
@@ -338,19 +347,67 @@ pub(super) fn snapshot_plan(
         .collect()
 }
 
+/// One line per pair whose working copy the plan snapshots without its peer.
+/// It says only what was seen: whether the pair still stands is unknown
+/// until the peer's pool is imported (it may have been taken over there).
+fn peers_not_seen(groups: &[SnapshotGroup]) -> Vec<String> {
+    let pairs: std::collections::BTreeSet<_> = groups
+        .iter()
+        .flat_map(|group| group.scope.peers_not_seen())
+        .collect();
+    pairs
+        .into_iter()
+        .map(|pair| format!("{}; the snapshot is of this side only.", not_checked(pair)))
+        .collect()
+}
+
+/// What `snapshot` and `fork` say of a pair whose peer they did not see.
+fn not_checked(pair: &zfs_tools::engine::operation::PeerNotSeen) -> String {
+    format!(
+        "the peer {} of {} was not seen: its pool is not imported, so the pair was not checked",
+        zfs_tools::engine::escape_display(&pair.peer),
+        zfs_tools::engine::escape_display(&pair.working_copy)
+    )
+}
+
+/// The line `fork` says when its source's peer was not seen, the first time
+/// only: `lossless` may plan twice.
+fn fork_note_once(
+    noted: &std::cell::Cell<bool>,
+    plan: &crate::tree::fork::ForkPlan,
+) -> Option<String> {
+    let pair = plan.peer_not_seen.as_ref()?;
+    (!noted.replace(true)).then(|| format!("{}.", not_checked(pair)))
+}
+
+/// [`peers_not_seen`] the first time it has lines: `lossless` may plan
+/// twice, and the run says it once.
+fn note_once(noted: &std::cell::Cell<bool>, groups: &[SnapshotGroup]) -> Vec<String> {
+    if noted.get() {
+        return Vec::new();
+    }
+    let lines = peers_not_seen(groups);
+    noted.set(!lines.is_empty());
+    lines
+}
+
 pub(super) fn snapshot(
     datasets: Vec<String>,
     dry_run: bool,
     inv: &mut Invocation,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The dry run and the snapshot plan alike, and say alike on stderr what
+    // they could not see; a run that plans more than once says it once.
+    let noted = std::cell::Cell::new(false);
     let Some(groups) = lossless(
         inv,
         dry_run,
         || {
-            Ok(snapshot_plan(
-                &zfs_tools::engine::state::observe()?,
-                &datasets,
-            )?)
+            let groups = snapshot_plan(&zfs_tools::engine::state::observe()?, &datasets)?;
+            for line in note_once(&noted, &groups) {
+                eprintln!("zboot: {line}");
+            }
+            Ok(groups)
         },
         |groups| {
             let mut text = String::new();
@@ -457,6 +514,102 @@ mod tests {
         fake.snap("a/data@before");
         let state = crate::tree::Backend::observe(&mut fake).unwrap();
         assert!(snapshot_plan(&state, &targets).is_err());
+    }
+
+    /// With the copy's pool exported, `snapshot` of the working copy plans,
+    /// and its dry run (`--json` included) and its run say which peer they
+    /// did not see; with the pool imported, nothing is said.
+    #[test]
+    fn snapshot_of_a_working_copy_whose_peer_pool_is_exported_is_planned_and_noted() {
+        use zfs_tools::engine::management::{Endpoint, PAIR_PROPERTY, PairRecord, Role};
+        let mut fake = crate::tree::fake::Fake::new();
+        for name in ["a/data", "a/data/child", "b/data"] {
+            fake.create(name);
+        }
+        let endpoint = |name: &str| Endpoint {
+            name: name.into(),
+            identity: fake.identity(name),
+        };
+        let record = PairRecord {
+            schema_version: 1,
+            pair_id: "11111111-1111-4111-8111-111111111111".into(),
+            endpoint: endpoint("a/data"),
+            peer: endpoint("b/data"),
+            role: Role::Primary,
+        };
+        fake.set("a/data", PAIR_PROPERTY, &record.encode().unwrap());
+        fake.set(
+            "b/data",
+            PAIR_PROPERTY,
+            &record.counterpart().encode().unwrap(),
+        );
+        fake.set("b/data", "readonly", "on");
+        fake.set("b/data", "canmount", "noauto");
+        let state = crate::tree::Backend::observe(&mut fake).unwrap();
+        let targets = ["a/data@before-change".to_owned()];
+        assert!(peers_not_seen(&snapshot_plan(&state, &targets).unwrap()).is_empty());
+        let mut away = state.clone();
+        let on_b = |name: &str| zfs_tools::engine::pool_of(name) == "b";
+        away.inspection.pools.retain(|pool| pool.name != "b");
+        away.inspection.datasets.retain(|d| !on_b(&d.name));
+        away.dataset_properties.retain(|name, _| !on_b(name));
+        away.pool_properties.remove("b");
+        let groups = snapshot_plan(&away, &targets).unwrap();
+        assert_eq!(groups[0].scope.datasets().len(), 2);
+        assert_eq!(
+            peers_not_seen(&groups),
+            [
+                "the peer b/data of a/data was not seen: its pool is not imported, so the pair \
+                 was not checked; the snapshot is of this side only."
+            ]
+        );
+        // A run that plans twice says it once.
+        let noted = std::cell::Cell::new(false);
+        assert!(note_once(&noted, &snapshot_plan(&state, &targets).unwrap()).is_empty());
+        assert_eq!(note_once(&noted, &groups).len(), 1);
+        assert!(note_once(&noted, &groups).is_empty());
+        let preview = serde_json::to_value(&groups).unwrap();
+        assert_eq!(
+            preview[0]["scope"]["peers_not_seen"],
+            serde_json::json!([{"working_copy": "a/data", "peer": "b/data"}])
+        );
+        // The copy itself is still refused, as read-only.
+        assert!(
+            snapshot_plan(&state, &["b/data@x".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("b/data is read-only")
+        );
+    }
+
+    #[test]
+    fn fork_says_once_that_its_sources_peer_was_not_seen() {
+        let mut fake = crate::tree::fake::Fake::new();
+        fake.create("a/ROOT");
+        fake.create("a/ROOT/be");
+        fake.set("a/ROOT/be", "mountpoint", "/");
+        fake.set("a/ROOT/be", "canmount", "noauto");
+        fake.snap("a/ROOT/be@base");
+        let mut plan =
+            crate::tree::fork::plan_with(&mut fake, "a/ROOT/be@base", "a/ROOT/new").unwrap();
+        let noted = std::cell::Cell::new(false);
+        assert_eq!(fork_note_once(&noted, &plan), None);
+        plan.peer_not_seen = Some(zfs_tools::engine::operation::PeerNotSeen {
+            working_copy: "a/ROOT/be".into(),
+            peer: "b/ROOT/be".into(),
+        });
+        assert_eq!(
+            fork_note_once(&noted, &plan).as_deref(),
+            Some(
+                "the peer b/ROOT/be of a/ROOT/be was not seen: its pool is not imported, so the \
+                 pair was not checked."
+            )
+        );
+        assert_eq!(fork_note_once(&noted, &plan), None);
+        assert_eq!(
+            serde_json::to_value(&plan).unwrap()["peer_not_seen"],
+            serde_json::json!({"working_copy": "a/ROOT/be", "peer": "b/ROOT/be"})
+        );
     }
 
     #[test]

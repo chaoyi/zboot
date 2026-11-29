@@ -135,6 +135,21 @@ lowercase hex digits. `ID` is an operation id as `status` prints it.
   prints each stage of the handoff as a `ZBOOT_HANDOFF_...` line. A zboot
   that zboot starts gets `ZBOOT_VERBOSE=1`, which has the same effect.
 
+The verbs that can run for minutes print one indented line to stderr as
+each phase begins, whether or not `-v` or `--json` is given. In the UKI, every
+command that reopens pools says `reopening pool NAME writable` first and
+`returning pool NAME to read-only` last. A `sync`, and the catch-up inside
+`primary`, says `holding`, `fencing DEST to receive`, `sending SNAP to DEST
+(about SIZE)` with the size `zfs send -n -P` estimates, `verifying`,
+`recording` and `releasing`. `primary` adds `fencing` the old primary,
+`capturing` its final snapshot (or `rolling` it back for a takeover),
+`swapping roles`, `activating`, `cleaning up`, `moving the boot default` and
+`closing the operation record`. `deploy DISK` says `checking DISK again,
+then erasing it` (the check can still refuse, and nothing is erased then),
+`partitioning`, `formatting the ESP`, `creating pool`, `extracting`,
+`configuring`, `sealing`, `installing the loader`, `publishing` and
+`exporting`. `restore` prints its own phases with its dialogue.
+
 ## Confirmation
 
 `--dry-run` previews an operation. Add `--json` when a program will read
@@ -230,15 +245,14 @@ zboot status [DATASET...] [--all] [--snapshots] [--devices]
 
 ```
 Boot environments
-  rpool/ROOT/default  running, default, primary of bpool/ROOT/default, snapshots level, candidate, kernels unprobed
+  rpool/ROOT/default  running, default, primary of bpool/ROOT/default, snapshots level
   rpool/ROOT/try  candidate, kernels unprobed
-  bpool/ROOT/default  secondary of rpool/ROOT/default, snapshots level, boot blocked (see Attention)
+  bpool/ROOT/default  read-only secondary of rpool/ROOT/default, snapshots level
 Pairs
   rpool/home -> bpool/home  secondary behind
 Interrupted
   sync 6f1c0b9e-... on rpool after step 1  zboot resume 6f1c0b9e-...
 Attention
-  bpool/ROOT/default: boot candidate blocked: secondary cannot boot as a writable environment
   rpool/ROOT/try/var has canmount=on inside boot environment rpool/ROOT/try
   boot environment rpool/ROOT/try has child dataset rpool/ROOT/try/var: fork and pair refuse a boot environment with children
   rpool/home -> bpool/home: secondary behind
@@ -249,7 +263,9 @@ The sections come in this order, empty ones left out; with nothing to show,
 `status` says so in one line. Spacing may vary. Short `status` reads ZFS state and the attached disks (path, size, model and serial) without mounting filesystems. It names each imported pool, summarizes its other datasets, and shows the snapshot count with commands for the full inventory. A BE marked `once` takes precedence over the persistent default when its pool is visible.
 
 - **Boot environments**: every one found on the imported pools, marked
-  `running` and `default`, with its pair role or clone origin.
+  `running` and `default`, with its pair role or clone origin. A validated
+  secondary is marked `read-only secondary` in the overview. Its boot refusal appears under
+  **Attention** if it is running or selected for default or one-time boot.
 - **Pairs**: every pair that is not a boot environment, with its direction
   and whether the secondary is level, behind or diverged. `snapshots level`
   means the copy has every snapshot and the working copy has changed since
@@ -305,6 +321,19 @@ zboot drop TARGET...                                                       †
   `snapshot a @x` is a usage error. With `--json`, `result` is an array of
   capture outcomes, one per snapshot-label group, each with its capture
   marker, status and verified snapshot points.
+- `snapshot` takes a pair's working copy, never its fenced copy. It does so
+  even while the peer's pool is not imported. It then prints
+  `zboot: the peer PEER of DATASET was not seen: its pool is not imported,
+  so the pair was not checked; the snapshot is of this side only.` on
+  stderr, with or without `--dry-run` and `--json`, and the JSON preview
+  lists the pair under `peers_not_seen`. Whether the pair still stands is
+  known only once that pool is imported: `zboot sync` then sends the
+  snapshot, or refuses if the peer was taken over meanwhile. It still refuses in three cases. The peer's pool is
+  imported but the peer is missing there, or that pool is imported under
+  another name. This side's pool records an unfinished operation, or the
+  working copy keeps a `zboot:placement` from a `primary` under way. Then
+  finish or abandon that operation with the peer's pool imported
+  ([why](DESIGN.md#pairs)).
 - `fork` clones a snapshot of a boot environment as a new boot environment
   in the same pool. With only DEST, it snapshots the running boot
   environment now (named as for `snapshot`; a preview makes none) and clones
@@ -324,6 +353,16 @@ zboot drop TARGET...                                                       †
   boot environment belong outside `POOL/ROOT`. The source may be unpaired or
   a pair's working copy, which keeps syncing ([Pairs](#pairs)); fork the
   working copy, not the fenced one.
+- `fork ROOT@SNAP NAME` forks a pair's working copy even while the peer's
+  pool is not imported, under the same conditions as `snapshot`. It then
+  prints `zboot: the peer PEER of DATASET was not seen: its pool is not
+  imported, so the pair was not checked.` on stderr, with or without
+  `--dry-run` and `--json`, and the JSON preview carries `peer_not_seen`.
+  The fork is not paired, so the Menu boots it without the peer (`--boot`
+  selects it for the next boot) while it refuses the paired working copy.
+  `fork NAME` without a snapshot then takes its snapshot first, as
+  `snapshot` does, and forks it; interrupted between the two, it leaves
+  that snapshot and no operation ([why](DESIGN.md#pairs)).
 - `fork` refuses a destination below a `zboot:staging` or `zboot:pending`
   mark, on its parent or inherited by it: finish or abandon that operation,
   or drop its staging, first. Snapshots other tools take of the new clone or
@@ -387,7 +426,8 @@ separate leaves are not guaranteed to capture the same moment.
 Clones of a working copy's snapshots, such as a `fork` of a paired boot
 environment, stay with the working copy: syncs go on, a snapshot a clone
 depends on is kept rather than deleted, and `status` lists the clones.
-`primary` refuses while either side has one: drop the clone first, or, to
+`primary` refuses while either side has one, and names each: drop it first
+(`zboot drop NAME`), or, to
 keep a fork, unpair before `zfs promote` (promoting takes the paired leaf's
 older snapshots, its anchor among them, to the fork). `pair` and `sync`
 refuse clones of the fenced copy's snapshots, and a leaf that is itself a
@@ -541,7 +581,9 @@ Around the transfer of a pair:
 | either | gone | DATASET's pair record is removed, its holds are kept, and DATASET is activated alone. You are stating that the peer is offline. | † DATASET |
 
 - A peer is *gone* when its pool is not imported, the dataset is absent, or
-  it no longer names this side.
+  it no longer names this side. `snapshot` of the working copy, and `fork`
+  of one of its snapshots, still run while the peer's pool is not imported
+  ([snapshot](#boot-environments-and-trees)).
 - When the pair's dataset is the boot default, `primary` moves the default
   to the new working copy.
 - A switch between pair members refuses while either side has a child
@@ -961,7 +1003,7 @@ Menu-only commands:
 | Command | Does |
 |---|---|
 | `N`, `N.M` | Boot environment N; `.M` picks its M-th kernel. Same as `boot N`. Options need the long form: `boot N -v`. |
-| `connect`, `connect --new` | Show the active SSH connection details, or start wired DHCP and SSH when inactive. `connect --new` closes existing sessions and issues fresh password credentials. On new password access, print the address, the host key fingerprint and its six words ([RECOVERY](RECOVERY.md#getting-in-remotely)), and a one-time password, valid until its first login or the end of that session. It needs exactly one wired interface with a link ([RECOVERY](RECOVERY.md#getting-in-remotely)), and a UKI built with the SSH tools; the shipped one has them. |
+| `connect`, `connect --new` | Show the active SSH connection details, or start wired DHCP and SSH when inactive: key-only for this boot's keys when their own start failed, otherwise with a password. `connect --new` closes existing sessions and issues fresh password credentials. On new password access, print the address, the host key fingerprint and its six words ([RECOVERY](RECOVERY.md#getting-in-remotely)), and a one-time password, valid until its first login or the end of that session. It needs exactly one wired interface with a link ([RECOVERY](RECOVERY.md#getting-in-remotely)), and a UKI built with the SSH tools; the shipped one has them. |
 | `rescan` | Look for pools again and import new ones read-only, then list. |
 | `list`, Enter | Show the whole listing again. |
 | `ls` | Same as `status`. |
@@ -973,7 +1015,15 @@ A BE row shows `blocked: REASON` when a boot check fails. Otherwise the
 menu admits the dataset and has found a usable kernel/initrd pair. A numbered kernel can be chosen explicitly if there is
 no unique default pair. The OS can still fail after handoff. A plain Enter
 or `list` redraws the menu and public SSH verification details.
+Each listing ends with the line saying where the loader came from (the ESP
+and its disk's model and serial, the USB stick, or that the EFI stub
+recorded no loader partition; [RECOVERY](RECOVERY.md#the-menu)), then any
+adopted hostid.
 A key during the five-second countdown pauses it for this menu visit.
+The countdown stays off, printing `Automatic boot is off: REASON`, for the
+reasons [RECOVERY](RECOVERY.md#the-menu) lists; of hibernation it counts only
+a swap signature a hibernating kernel rewrote, never a filesystem that could
+hold a swapfile.
 The one-time selection precedes the persistent default for that countdown
 and for bare `boot`. Manually booting another BE spends the visible request
 as well. Booting a rescue tar in RAM leaves the request in place.

@@ -369,6 +369,165 @@ fn resolve_loader_esp(
     Ok(Some(target))
 }
 
+/// Where this boot's loader came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoaderOrigin {
+    /// No UEFI variables to ask: not a UEFI boot.
+    NoFirmware,
+    /// systemd-stub recorded no partition for this boot: a network boot, or
+    /// media without a partition table, among others.
+    NoPartition,
+    /// The partition systemd-stub recorded for this boot, by PARTUUID.
+    Partition(String),
+}
+
+fn loader_origin() -> io::Result<LoaderOrigin> {
+    let variables = Path::new(LOADER_VARIABLE)
+        .parent()
+        .expect("the variable has a directory");
+    // An unmounted efivarfs leaves the directory empty.
+    let mounted = match std::fs::read_dir(variables) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if !mounted {
+        return Ok(LoaderOrigin::NoFirmware);
+    }
+    Ok(match loader_partuuid()? {
+        Some(uuid) => LoaderOrigin::Partition(uuid),
+        None => LoaderOrigin::NoPartition,
+    })
+}
+
+/// The menu's line naming where the loader came from, and whether it holds
+/// for the rest of the menu run. Only the answers that name no partition
+/// do; a partition is looked up again at every listing, so a second carrier
+/// of the same PARTUUID that enumerates late (a slower clone) is reported
+/// at the next one. Pure for tests: `on_usb` says whether the ESP's disk is
+/// attached by USB.
+pub(crate) fn loader_line(
+    origin: &LoaderOrigin,
+    landscape: &[device::Block],
+    on_usb: impl FnOnce(&device::Block) -> bool,
+) -> (String, bool) {
+    use zfs_tools::engine::escape_display as shown;
+    fn carriers<'a>(
+        rows: &'a [device::Block],
+        parent: Option<&'a device::Block>,
+        uuid: &str,
+        found: &mut std::collections::BTreeMap<
+            String,
+            (&'a device::Block, Option<&'a device::Block>),
+        >,
+    ) {
+        for row in rows {
+            if row.kind == "part"
+                && row
+                    .partuuid
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(uuid))
+            {
+                found.insert(row.device_number.clone(), (row, parent));
+            }
+            carriers(&row.children, Some(row), uuid, found);
+        }
+    }
+    let uuid = match origin {
+        LoaderOrigin::NoFirmware => {
+            return (
+                "Loaded without UEFI firmware variables; the loader is unknown.".into(),
+                true,
+            );
+        }
+        LoaderOrigin::NoPartition => {
+            return (
+                "The EFI stub recorded no loader partition for this boot (network boot, or media without a partition table).".into(),
+                true,
+            );
+        }
+        LoaderOrigin::Partition(uuid) => uuid,
+    };
+    let mut found = std::collections::BTreeMap::new();
+    carriers(landscape, None, uuid, &mut found);
+    let mut found = found.into_values();
+    let (partition, disk) = match (found.next(), found.next()) {
+        (Some(only), None) => only,
+        (None, _) => {
+            return (
+                format!(
+                    "Loaded from ESP PARTUUID {}, which no attached partition carries now.",
+                    shown(uuid)
+                ),
+                false,
+            );
+        }
+        (Some(_), Some(_)) => {
+            return (
+                format!(
+                    "Loaded from ESP PARTUUID {}, which more than one partition carries.",
+                    shown(uuid)
+                ),
+                false,
+            );
+        }
+    };
+    let model = disk.and_then(|disk| device::clean(&disk.model));
+    let serial = disk.and_then(|disk| device::clean(&disk.serial));
+    let named = match (model, serial) {
+        (Some(model), Some(serial)) => format!("{}, serial {}", shown(&model), shown(&serial)),
+        (Some(model), None) => format!("{}, no serial reported", shown(&model)),
+        (None, Some(serial)) => format!("a disk with serial {}", shown(&serial)),
+        (None, None) => match disk {
+            Some(disk) => format!("{}, no model or serial reported", shown(&disk.path)),
+            None => "a disk that reports no model or serial".into(),
+        },
+    };
+    let esp = format!("ESP {} (PARTUUID {})", shown(&partition.path), shown(uuid));
+    let line = if disk.is_some_and(on_usb) {
+        format!("Loaded from the USB stick {named}: {esp}.")
+    } else {
+        format!("Loaded from {esp} on {named}.")
+    };
+    (line, false)
+}
+
+/// The menu's loader line, observed now; see [`loader_line`]. A partition
+/// costs one block inventory (`lsblk`) and a read of its disk's sysfs path.
+pub(crate) fn observe_loader_line() -> (String, bool) {
+    use zfs_tools::engine::escape_display as shown;
+    let origin = match loader_origin() {
+        Ok(origin) => origin,
+        Err(error) => {
+            return (
+                format!(
+                    "Loader unknown: LoaderDevicePartUUID cannot be read: {}.",
+                    shown(&error.to_string())
+                ),
+                false,
+            );
+        }
+    };
+    if !matches!(origin, LoaderOrigin::Partition(_)) {
+        return loader_line(&origin, &[], |_| false);
+    }
+    let landscape = match device::observe_landscape() {
+        Ok(landscape) => landscape.blockdevices,
+        Err(error) => {
+            return (
+                format!(
+                    "Loader unknown: the devices are unreadable: {}.",
+                    shown(&error.to_string())
+                ),
+                false,
+            );
+        }
+    };
+    loader_line(&origin, &landscape, |disk| {
+        device::on_usb(&disk.device_number)
+    })
+}
+
 pub(crate) fn open_directory(root: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -826,5 +985,90 @@ mod tests {
         bytes.push(0);
         assert!(loader_uuid(&bytes).is_err());
         assert!(loader_uuid(&bytes[..bytes.len() - 3]).is_err());
+    }
+    fn esp_disk(model: Option<&str>, serial: Option<&str>) -> device::Landscape {
+        device::parse_landscape(
+            &serde_json::json!({"blockdevices": [{
+                "path": "/dev/nvme1n1", "maj:min": "259:5", "type": "disk", "size": 2_u64 << 40,
+                "log-sec": 512, "phy-sec": 512, "ro": false, "model": model, "serial": serial,
+                "mountpoints": [],
+                "children": [
+                    {"path": "/dev/nvme1n1p1", "maj:min": "259:6", "type": "part",
+                     "size": 1_u64 << 40, "log-sec": 512, "phy-sec": 512, "ro": false,
+                     "fstype": "zfs_member", "partuuid": "00000000-1111-2222-3333-444444444444",
+                     "mountpoints": []},
+                    {"path": "/dev/nvme1n1p9", "maj:min": "259:7", "type": "part",
+                     "size": 512_u64 << 20, "log-sec": 512, "phy-sec": 512, "ro": false,
+                     "fstype": "vfat", "partuuid": "3BA59814-AAAA-4BBB-8CCC-DDDDEEEEFFFF",
+                     "mountpoints": []},
+                ],
+            }]})
+            .to_string(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn the_loader_line_names_the_esp_and_its_disk() {
+        let uuid = "3ba59814-aaaa-4bbb-8ccc-ddddeeeeffff";
+        let origin = LoaderOrigin::Partition(uuid.into());
+        let disk = esp_disk(Some("Samsung SSD 990 PRO 2TB"), Some("S7HENJ0X"));
+        let nvme = |disk: &device::Block| {
+            assert_eq!(disk.path, "/dev/nvme1n1");
+            false
+        };
+        // A partition is looked up again at every listing, so a slower
+        // clone of the same PARTUUID is reported at the next one.
+        assert_eq!(
+            loader_line(&origin, &disk.blockdevices, nvme),
+            (
+                format!(
+                    "Loaded from ESP /dev/nvme1n1p9 (PARTUUID {uuid}) on Samsung SSD 990 PRO 2TB, serial S7HENJ0X."
+                ),
+                false
+            )
+        );
+        // On a USB disk it is the stick.
+        assert_eq!(
+            loader_line(&origin, &disk.blockdevices, |_| true).0,
+            format!(
+                "Loaded from the USB stick Samsung SSD 990 PRO 2TB, serial S7HENJ0X: ESP /dev/nvme1n1p9 (PARTUUID {uuid})."
+            )
+        );
+        let bare = esp_disk(None, None);
+        assert_eq!(
+            loader_line(&origin, &bare.blockdevices, |_| false).0,
+            format!(
+                "Loaded from ESP /dev/nvme1n1p9 (PARTUUID {uuid}) on /dev/nvme1n1, no model or serial reported."
+            )
+        );
+    }
+    #[test]
+    fn the_loader_line_states_a_missing_partition_and_keeps_only_that_answer() {
+        let none = |_: &device::Block| -> bool { panic!("no disk to ask about") };
+        assert_eq!(
+            loader_line(&LoaderOrigin::NoPartition, &[], none),
+            (
+                "The EFI stub recorded no loader partition for this boot (network boot, or media without a partition table).".into(),
+                true
+            )
+        );
+        assert_eq!(
+            loader_line(&LoaderOrigin::NoFirmware, &[], none),
+            (
+                "Loaded without UEFI firmware variables; the loader is unknown.".into(),
+                true
+            )
+        );
+        // A stick may still be enumerating, so a missing partition is
+        // looked up again at the next listing.
+        let elsewhere = LoaderOrigin::Partition("6ff4bb2d-0000-4000-8000-000000000000".into());
+        let disk = esp_disk(Some("model"), Some("serial"));
+        assert_eq!(
+            loader_line(&elsewhere, &disk.blockdevices, none),
+            (
+                "Loaded from ESP PARTUUID 6ff4bb2d-0000-4000-8000-000000000000, which no attached partition carries now.".into(),
+                false
+            )
+        );
     }
 }
