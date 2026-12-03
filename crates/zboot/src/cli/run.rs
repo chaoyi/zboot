@@ -1172,13 +1172,17 @@ mod tests {
 
     #[test]
     fn a_replan_naming_an_unreviewed_pool_refuses_as_stale_or_to_run_again() {
-        assert!(replan_refusal(&[], true).is_none());
-        for (confirmed, code) in [(true, 3), (false, 1)] {
-            zfs_tools::engine::effect::reset();
-            let refusal = replan_refusal(&["bpool".into()], confirmed).unwrap();
-            assert_eq!(crate::consent::is_stale(refusal.as_ref()), confirmed);
-            assert_eq!(finish(Err(refusal), None, false, "sync"), code);
-        }
+        let stderr = crate::factory::tests::classified_child("replan-refusal", "sync", 0, |_| {
+            assert!(replan_refusal(&[], true).is_none());
+            for (confirmed, code) in [(true, 3), (false, 1)] {
+                zfs_tools::engine::effect::reset();
+                let refusal = replan_refusal(&["bpool".into()], confirmed).unwrap();
+                assert_eq!(crate::consent::is_stale(refusal.as_ref()), confirmed);
+                assert_eq!(finish(Err(refusal), None, false, "sync"), code);
+            }
+            Ok(())
+        });
+        assert!(stderr.contains("it now also writes pool bpool"), "{stderr}");
     }
 
     #[test]
@@ -1189,25 +1193,28 @@ mod tests {
 
     #[test]
     fn successive_menu_commands_restore_the_session_and_clear_their_effects() {
-        zfs_tools::engine::effect::reset();
-        zfs_tools::engine::effect::operation_hint("outer operation");
-        for previous_effect in [false, true] {
-            if previous_effect {
-                zfs_tools::engine::effect::mark();
+        crate::factory::tests::classified_child("menu-session-effects", "menu", 0, |_| {
+            zfs_tools::engine::effect::reset();
+            zfs_tools::engine::effect::operation_hint("outer operation");
+            for previous_effect in [false, true] {
+                if previous_effect {
+                    zfs_tools::engine::effect::mark();
+                }
+                {
+                    let _session = MenuEffects::new();
+                    assert!(!zfs_tools::engine::effect::any());
+                    assert!(zfs_tools::engine::effect::operation_hints().is_empty());
+                    zfs_tools::engine::effect::mark();
+                    zfs_tools::engine::effect::operation_hint("inner operation");
+                }
+                assert_eq!(zfs_tools::engine::effect::any(), previous_effect);
+                assert_eq!(
+                    zfs_tools::engine::effect::operation_hints(),
+                    vec!["outer operation"]
+                );
             }
-            {
-                let _session = MenuEffects::new();
-                assert!(!zfs_tools::engine::effect::any());
-                assert!(zfs_tools::engine::effect::operation_hints().is_empty());
-                zfs_tools::engine::effect::mark();
-                zfs_tools::engine::effect::operation_hint("inner operation");
-            }
-            assert_eq!(zfs_tools::engine::effect::any(), previous_effect);
-            assert_eq!(
-                zfs_tools::engine::effect::operation_hints(),
-                vec!["outer operation"]
-            );
-        }
-        zfs_tools::engine::effect::reset();
+            zfs_tools::engine::effect::reset();
+            Ok(())
+        });
     }
 }

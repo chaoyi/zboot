@@ -767,6 +767,14 @@ mod tests {
         .map_err(|error| refuse(error.to_string()))
     }
 
+    /// Take the lock once its holders are gone. Another test's concurrent fork
+    /// can keep a copy of the close-on-exec lock file until its exec, so a
+    /// release is eventual, not immediate.
+    fn released_writer(path: &std::path::Path) -> Result<WriterLock> {
+        WriterLock::acquire_at(path, "menu inventory fixture", DEADLINE, |_| {})
+            .map_err(|error| refuse(error.to_string()))
+    }
+
     #[test]
     fn inventory_borrows_the_batch_flock_through_the_entire_callback() {
         let scratch = crate::factory::tests::Scratch::new();
@@ -797,7 +805,7 @@ mod tests {
         .unwrap();
         assert_eq!(value, 7);
         assert!(published.lock().unwrap().upgrade().is_none());
-        local_writer(&path).unwrap();
+        released_writer(&path).unwrap();
     }
 
     #[test]
@@ -819,7 +827,7 @@ mod tests {
         assert!(error.to_string().contains("another ZFS writer"));
         assert!(!invoked.get());
         drop(foreign);
-        inventory_with(&published, || local_writer(&path), || Ok(())).unwrap();
+        inventory_with(&published, || released_writer(&path), || Ok(())).unwrap();
         assert!(published.lock().unwrap().upgrade().is_none());
     }
 
@@ -848,7 +856,7 @@ mod tests {
                 .contains("inventory changed")
         );
         assert_eq!(acquired.get(), 1);
-        local_writer(&path).unwrap();
+        released_writer(&path).unwrap();
     }
 
     #[test]
@@ -887,7 +895,7 @@ mod tests {
         release.send(()).unwrap();
         manager.drain().unwrap();
         assert!(published.lock().unwrap().upgrade().is_none());
-        local_writer(&path).unwrap();
+        released_writer(&path).unwrap();
     }
 
     #[test]

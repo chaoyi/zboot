@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/zfs-tools", "crates/zboot", "crates/zsnap", "crates/zboot-helpers"]
+members = ["crates/zfs-tools", "crates/zboot", "crates/zsnap", "crates/zboot-helpers", "crates/dataset"]
 resolver = "3"
 
 [workspace.package]

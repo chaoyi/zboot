@@ -16,10 +16,12 @@ and testing follow my own setup.
   while readers use them ([library guide](crates/zfs-tools/README.md)).
 - **zsnap** takes snapshots, applies retention and supervises protected readers
   ([crates/zsnap/README.md](crates/zsnap/README.md)).
+- **dataset** opens and releases declared encrypted filesystems for named
+  holders. Fleet packages it separately for hosts with the native storage
+  helper. [Dataset guide](crates/dataset/README.md)
 
-The two user-facing commands are `zboot` and `zsnap`. The workspace also builds
-their internal helpers, `zboot-probe-signatures` and `zboot-change-key`, for four
-executables in total. Rust consumers use the supported `zfs-tools` API; complete
+The workspace also builds the internal helpers `zboot-probe-signatures` and
+`zboot-change-key`. Rust consumers use the supported `zfs-tools` API; complete
 reader jobs use `zsnap protect` and `zsnap recover`.
 
 zboot keeps its state in ZFS properties and nothing else. A boot environment
@@ -69,8 +71,8 @@ something and did not finish, and the message names the next step
 
 ## Developer entry points
 
-The four Cargo packages are the `zfs-tools` library (`crates/zfs-tools`), the
-`zboot` and `zsnap` applications (`crates/zboot`, `crates/zsnap`) and the
+The Cargo packages are the `zfs-tools` library (`crates/zfs-tools`), the
+`zboot`, `zsnap` and `dataset` applications (under `crates/`) and the
 internal helpers (`crates/zboot-helpers`). The applications use the library's
 private engine through its hidden, unsupported `engine` module; other
 consumers use the supported API at the crate root. The helper package uses the host's dynamic libblkid and
@@ -78,7 +80,7 @@ libzfs_core libraries.
 
 | Job | Command | Output or scope |
 |---|---|---|
-| Build developer binaries | `just build` or `cargo build --workspace --bins --locked` | zboot, zsnap and their two internal helpers |
+| Build developer binaries | `just build` or `cargo build --workspace --bins --locked` | zboot, zsnap, dataset and the two internal helpers |
 | Build only the native library | `cargo build -p zfs-tools --lib --locked` | the supported API, without the applications or the engine feature |
 | Run offline checks | `just test` or `sh tests/check.sh` | Rust, Clippy, formatting and file-only suites |
 | Build the pinned distribution | `just dist OUT` or `dist/dist.sh OUT` | UKI, Debian package, matching source archive and unpacked installation; see [BUILD](docs/BUILD.md) |

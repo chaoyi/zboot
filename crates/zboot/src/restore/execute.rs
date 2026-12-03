@@ -2890,8 +2890,13 @@ pub fn abandon(backend: &mut impl Backend, id: &str) -> Result<Abandoned> {
     // Every pair the plan ends had its other side on A: end them only once A
     // is known erased. An owner gone, replaced or paired otherwise since is
     // reported and left as it is, never a reason to keep the operation. An
-    // erase whose outcome is unknown refuses here, before any effect.
+    // erase whose outcome is unknown refuses here, before any effect. An old
+    // pool that is still imported was not erased, whatever its disk reads.
     let view = run.backend.view()?;
+    let imported = state
+        .old_pool
+        .as_ref()
+        .is_some_and(|old| view.pools.iter().any(|pool| pool.guid == old.guid));
     let endings: Vec<_> = state
         .ended_pairs
         .iter()
@@ -2905,7 +2910,7 @@ pub fn abandon(backend: &mut impl Backend, id: &str) -> Result<Abandoned> {
         false
     } else if phase >= Phase::Erased {
         true
-    } else if phase == Phase::Erasing {
+    } else if phase == Phase::Erasing && !imported {
         let identity = run.backend.disk_identity(&state.disk.path)?;
         if !state.disk.same_disk(&identity) {
             return Err(refuse(

@@ -1,0 +1,20 @@
+[package]
+name = "dataset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Named holds on declared encrypted dataset trees"
+
+[dependencies]
+anyhow = "1"
+clap.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize = "1"
+zfs-tools = { path = "../zfs-tools" }
+
+[lints]
+workspace = true

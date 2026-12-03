@@ -459,7 +459,9 @@ loss that changed, asks again.
 `zboot abandon [ID]` ends an operation without finishing it. It prints what
 it leaves and destroys nothing. For a restore, from the erase until the kept
 trees are back on A and verified, the staging may be the only copy, so it
-keeps its holds.
+keeps its holds. A restore abandoned at its erase step ends the pairs whose
+other side was on A only if A's old pool is gone: neither imported nor still
+on the disk. Otherwise they stay, and `zboot unpair` ends one.
 For a sync whose data is not yet verified, the copy stays fenced with the
 snapshots it received and the next `sync` continues from them; a new copy
 stays fenced in its receive container, which the message names. Abandoning

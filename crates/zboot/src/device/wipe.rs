@@ -168,6 +168,8 @@ pub(crate) trait Effects: Nvme {
     fn plan(&mut self, path: &str) -> Result<DiskReview, Error>;
     /// Open `path` exclusively and check it is still `device_number`.
     fn claim(&mut self, path: &str, device_number: &str) -> Result<Self::Claim, Error>;
+    /// Flush writes made through this block device before verifying them.
+    fn sync(&mut self, claim: &Self::Claim) -> Result<(), Error>;
     /// Have the kernel reread the claimed disk's partition table.
     fn reread(&mut self, claim: &Self::Claim) -> Result<(), Error>;
     /// Run a fixed native program.
@@ -176,6 +178,14 @@ pub(crate) trait Effects: Nvme {
     /// nothing.
     fn probe(&mut self, path: &str) -> Result<(), Error>;
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<(), Error>;
+    /// An uncached read of the reviewed disk: the evidence that a label is
+    /// gone after an erase, or still there when a restore is abandoned.
+    fn readback_at(
+        &mut self,
+        disk: &DiskIdentity,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), Error>;
 }
 
 pub(crate) const PROBE: &str = "/sbin/zboot-probe-signatures";
@@ -254,6 +264,11 @@ impl Effects for Native {
         }
         Ok(file)
     }
+    fn sync(&mut self, claim: &fs::File) -> Result<(), Error> {
+        claim
+            .sync_all()
+            .map_err(|e| refuse(format!("cannot flush the cleared device: {e}")))
+    }
     fn reread(&mut self, claim: &fs::File) -> Result<(), Error> {
         super::reread_partitions(claim)
     }
@@ -273,6 +288,95 @@ impl Effects for Native {
             .and_then(|file| file.read_exact_at(buffer, offset))
             .map_err(|e| refuse(format!("cannot read {path} at {offset}: {e}")))
     }
+    fn readback_at(
+        &mut self,
+        disk: &DiskIdentity,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        direct_read(disk, offset, buffer).map_err(|e| {
+            refuse(format!(
+                "cannot directly read {} at {offset}: {e}",
+                disk.path
+            ))
+        })
+    }
+}
+
+fn direct_read(disk: &DiskIdentity, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    // The disk and each partition have separate block-device page caches,
+    // and ZFS writes its labels past all of them. A page of the disk's cache
+    // stays as it was read while anything holds the disk or a partition
+    // open, an imported pool included. Whether a label is there is asked of
+    // the medium. After a clear, the writer has flushed its own device first.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&disk.path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_block_device()
+        || super::device_number(&metadata) != disk.device_number
+    {
+        return Err(std::io::Error::other("not the reviewed block device"));
+    }
+    if u64::from(rustix::fs::ioctl_blksszget(&file)?) != disk.logical_sector
+        || file.seek(SeekFrom::End(0))? != disk.bytes
+    {
+        return Err(std::io::Error::other("the reviewed disk geometry changed"));
+    }
+    read_sectors(&file, disk, offset, buffer)
+}
+
+/// Copy only the requested header from full, aligned logical sectors.
+/// Keep the last GPT sector in bounds even on a disk with 512-byte sectors.
+fn read_sectors(
+    file: &fs::File,
+    disk: &DiskIdentity,
+    mut offset: u64,
+    mut output: &mut [u8],
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileExt;
+
+    let sector = disk.logical_sector;
+    if !matches!(sector, 512 | 4096)
+        || !disk.bytes.is_multiple_of(sector)
+        || offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > disk.bytes)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid disk read range",
+        ));
+    }
+
+    #[repr(align(4096))]
+    struct AlignedSector([u8; 4096]);
+    let mut block = AlignedSector([0; 4096]);
+    let bytes = &mut block.0[..sector as usize];
+    while !output.is_empty() {
+        let within = (offset % sector) as usize;
+        match file.read_at(bytes, offset - within as u64) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(n) if n != bytes.len() => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "short disk sector read",
+                ));
+            }
+            Ok(_) => {}
+        }
+        let count = output.len().min(bytes.len() - within);
+        output[..count].copy_from_slice(&bytes[within..within + count]);
+        output = &mut output[count..];
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 /// The probe helper's protocol: exit 0 with its marker is absence; 2 is a
@@ -484,6 +588,8 @@ pub(crate) fn label_extents(review: &DiskReview) -> Result<Vec<Extent>, Error> {
 
 /// Read only the original member ranges on the same physical disk. An
 /// exported pool is still present; missing partition nodes prove nothing.
+/// The ranges are read from the medium, not the disk's page cache, which can
+/// still show a range as it was before a pool was created there.
 pub(crate) fn labels_present(disk: &DiskIdentity, regions: &[Extent]) -> Result<bool, Error> {
     if super::observe_identity(&disk.path)? != *disk {
         return Err(refuse(
@@ -520,7 +626,8 @@ fn labels_present_with(
                 "original ZFS label range lies outside the bound disk",
             ));
         }
-        if zfs_label(effects, &disk.path, region.start, region.bytes)?.is_some() {
+        let mut read = |offset, header: &mut [u8]| effects.readback_at(disk, offset, header);
+        if find_zfs_label(region.start, region.bytes, &mut read)?.is_some() {
             return Ok(true);
         }
         // An erased config header is zero. Unrecognized nonzero bytes may be
@@ -528,7 +635,7 @@ fn labels_present_with(
         let aligned = region.bytes & !(LABEL - 1);
         for offset in [0, LABEL, aligned - 2 * LABEL, aligned - LABEL] {
             let mut header = [0_u8; 12];
-            effects.read_at(&disk.path, region.start + offset + (16 << 10), &mut header)?;
+            read(region.start + offset + (16 << 10), &mut header)?;
             if header != [0; 12] {
                 return Err(refuse(
                     "original ZFS label header is unreadable or unrecognized",
@@ -1026,6 +1133,16 @@ fn zfs_label(
     start: u64,
     bytes: u64,
 ) -> Result<Option<u64>, Error> {
+    find_zfs_label(start, bytes, |offset, header| {
+        effects.read_at(disk, offset, header)
+    })
+}
+
+fn find_zfs_label(
+    start: u64,
+    bytes: u64,
+    mut read_header: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<Option<u64>, Error> {
     let aligned = bytes & !(LABEL - 1);
     if aligned < 4 * LABEL {
         return Ok(None);
@@ -1033,7 +1150,7 @@ fn zfs_label(
     for offset in [0, LABEL, aligned - 2 * LABEL, aligned - LABEL] {
         let mut header = [0_u8; 12];
         // vdev_phys_t (the config nvlist) follows 16 KiB of pad and boot header.
-        effects.read_at(disk, start + offset + (16 << 10), &mut header)?;
+        read_header(start + offset + (16 << 10), &mut header)?;
         if header[0] == 1
             && header[1] <= 1
             && header[2..8] == [0; 6]
@@ -1046,13 +1163,12 @@ fn zfs_label(
 }
 
 fn no_zfs_label(
-    effects: &mut impl Effects,
-    disk: &str,
     what: &str,
     start: u64,
     bytes: u64,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    match zfs_label(effects, disk, start, bytes)? {
+    match find_zfs_label(start, bytes, read)? {
         None => Ok(()),
         Some(offset) => Err(refuse(format!(
             "a ZFS label remains on {} at byte {offset}",
@@ -1062,11 +1178,14 @@ fn no_zfs_label(
 }
 
 /// A GPT header ("EFI PART") at LBA 1 or the last LBA.
-fn no_gpt(effects: &mut impl Effects, identity: &DiskIdentity) -> Result<(), Error> {
+fn no_gpt(
+    identity: &DiskIdentity,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let sector = identity.logical_sector;
     for (which, offset) in [("primary", sector), ("backup", identity.bytes - sector)] {
         let mut signature = [0_u8; 8];
-        effects.read_at(&identity.path, offset, &mut signature)?;
+        read(offset, &mut signature)?;
         if &signature == b"EFI PART" {
             return Err(refuse(format!(
                 "the {which} GPT header remains on {}",
@@ -1164,8 +1283,9 @@ fn sanitize<E: Effects>(
     drop(claim);
     bare(effects, disk)?;
     effects.probe(&disk.path)?;
-    no_zfs_label(effects, &disk.path, &disk.path, 0, disk.bytes)?;
-    no_gpt(effects, disk)?;
+    let mut read = |offset, header: &mut [u8]| effects.read_at(&disk.path, offset, header);
+    no_zfs_label(&disk.path, 0, disk.bytes, &mut read)?;
+    no_gpt(disk, read)?;
     Ok(completion)
 }
 
@@ -1187,13 +1307,17 @@ fn clear<E: Effects>(
             effects.run("zpool", &words(&["labelclear", "-f", &partition.path]))?;
         }
         effects.run("wipefs", &words(&["--all", &partition.path]))?;
+        // Flush the partition's own address space before reading its extent
+        // through the whole disk. Another opener may have held the alias live.
+        let partition_claim = effects.claim(&partition.path, &partition.device_number)?;
+        effects.sync(&partition_claim)?;
+        drop(partition_claim);
         effects.probe(&partition.path)?;
         no_zfs_label(
-            effects,
-            &disk.path,
             &partition.path,
             extent.start,
             extent.bytes,
+            |offset, header| effects.readback_at(disk, offset, header),
         )?;
     }
     drop(effects.claim(&disk.path, &disk.device_number)?);
@@ -1203,21 +1327,17 @@ fn clear<E: Effects>(
     effects.run("wipefs", &words(&["--all", &disk.path]))?;
     effects.run("sgdisk", &words(&["--zap-all", &disk.path]))?;
     let claim = effects.claim(&disk.path, &disk.device_number)?;
+    effects.sync(&claim)?;
     effects.reread(&claim)?;
     drop(claim);
     bare(effects, disk)?;
     effects.probe(&disk.path)?;
-    no_zfs_label(effects, &disk.path, &disk.path, 0, disk.bytes)?;
+    let mut read = |offset, header: &mut [u8]| effects.readback_at(disk, offset, header);
+    no_zfs_label(&disk.path, 0, disk.bytes, &mut read)?;
     for extent in extents {
-        no_zfs_label(
-            effects,
-            &disk.path,
-            &extent.path,
-            extent.start,
-            extent.bytes,
-        )?;
+        no_zfs_label(&extent.path, extent.start, extent.bytes, &mut read)?;
     }
-    no_gpt(effects, disk)
+    no_gpt(disk, read)
 }
 
 #[cfg(test)]

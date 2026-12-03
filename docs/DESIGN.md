@@ -1092,7 +1092,11 @@ sanitize failure or an uncertain outcome refuses and never falls back.
   partitions, no signature found by `zboot-probe-signatures`, no ZFS label in
   the disk or any saved partition, no GPT header and an unchanged identity.
   The probe does not prove secure erasure. A system without it refuses every
-  erase plan.
+  erase plan. After metadata clearing the labels and GPT headers are read
+  from the medium, in whole sectors with direct reads. *Why:* the disk and
+  each partition have separate page caches, and the disk's keeps a page as
+  it was read for as long as anything holds the disk or a partition open,
+  so it can still show a label that was cleared through its partition.
 
 QEMU has no NVMe Sanitize command, so the sanitize path is tested natively
 against a fake `nvme` and on real controllers
@@ -1184,7 +1188,16 @@ that is lost and every pair record restore ends.
   may be the only good copy, so its holds and marker stay, with the original
   placement kept as `org.zfs-tools:restore-placement:<id>:` metadata on it:
   the receipt's chunks, then a manifest naming their digest. The receipt
-  itself is removed only after that copy reads back.
+  itself is removed only after that copy reads back. An abandon at the erase
+  step, whose outcome no record tells, ends a pair whose other side was on A
+  only when A's old pool is gone. An old pool that is still imported keeps
+  the pair record, and the disk is not asked. Otherwise abandon reads that
+  pool's saved label ranges from the medium, as the wipe's verification
+  does: a label keeps the record; a range that cannot be read, or holds
+  neither a label nor zeros, refuses the abandon before any effect. *Why not
+  the page cache:* ZFS writes labels past it, so a range read through the
+  disk before a pool was created there still reads clear while anything
+  holds the disk or one of its partitions open, the imported pool included.
 - **The loader.** Restore installs the `zboot.efi` that SOURCE ships, read
   from the held snapshot and bound into the token. *Why no `restore --efi
   FILE`:* the held snapshot still has the loader for a resume after a reboot,
@@ -1284,6 +1297,12 @@ no open operation; no persistent writer epoch enforces this across builds.
   An unreaped leader is reaped only by a later bounded query: a caller that
   makes none keeps the zombie until it exits. No test holds a query or an
   effect child in uninterruptible sleep; an unreaped child is simulated only.
+- **Abandon at the erase step.** Unless A's old pool is imported, whether
+  it is gone is read from the label ranges it had at the plan
+  ([Guided restore](#guided-restore)). A pool moved off them since (`zpool
+  replace`, or attach and detach) keeps a label there, and its pair; if that
+  partition is then cleared by hand and the pool exported, the ranges read
+  as erased and abandon ends the pair of a pool that still exists.
 - **Test coverage.** Results qualify only the exact source, runtime and
   application combination tested ([TESTING](TESTING.md#qualification)).
   Engine tests alone, with no acceptance case, cover `primary` and an
@@ -1304,6 +1323,33 @@ no open operation; no persistent writer epoch enforces this across builds.
 - zsnap's scheduled snapshots of a working copy still need the peer's pool
   imported. Whether they should follow the rule for `snapshot` and `fork`
   ([Pairs](#pairs)) is open.
+- Should a working copy boot unattended when its peer is gone? Today the
+  Menu refuses it while the peer's pool cannot be read, until a typed
+  `primary` or `unpair`, as the survivor rule above says
+  ([RECOVERY](RECOVERY.md#a-pairs-other-disk-away)), so a dead second disk
+  stops every unattended reboot. The refusal guards against split brain;
+  the choice is the operator's.
+- A published fork that gained a child or was promoted refuses resume and
+  abandon alike (`clone_at`). Abandon writes its staging marks right after
+  that check, before its other refusals, and checks no `bootfs` first.
+- In catch-up and takeover, `primary` records no activation approval when
+  it starts: step 6 recomputes it from native state and does not compare it
+  with the plan's. The text preview does not print `volmode`.
+- No acceptance case clears a space limit (`quota=none`, `refquota=none`);
+  STOCK-SYNC-NATIVE only sets one.
+- Should an abandon at the erase step end a pair on its label read at all?
+  Leaving each pending pair for `zboot unpair`, with a note of what was
+  read, would also cover a pool moved off its planned ranges (limitations
+  above). The label ranges a restore saves are the partitions `lsblk` types
+  `zfs_member`; binding the old pool's own leaves would not depend on that
+  probe, which reads through each partition's page cache.
+- The wipe's look for a label before `zpool labelclear`, and the sanitize
+  verification, still read through the disk's page cache, and sanitize does
+  not read the former partitions' label positions. For the clear, a stale
+  page costs a refusal after `wipefs` already ran, or a `labelclear` that
+  fails on a label already gone; its verification from the medium decides.
+  Not run: the direct reads on 4096-byte sectors, or on a range that fails
+  to read.
 - Not designed yet: non-Debian roots (kernel naming, `root=zfs:`, one QEMU case on a
   dracut root); reading boot environments without importing (`zdb -e`); signed
   UKIs under Secure Boot, where a key file on the ESP would need the same

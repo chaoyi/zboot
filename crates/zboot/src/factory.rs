@@ -49,6 +49,10 @@ pub const FLOOR: &[&str] = &[
 /// zboot's package definition. `dist/dist.sh` builds the same package;
 /// both append the `Version` field.
 const CONTROL: &str = include_str!("../../../dist/deb/control");
+/// The package's install gate, as `dist/dist.sh` ships it. In the factory's
+/// root, which has no `/dev/zfs`, its `zfs get` fails and it lets the install
+/// proceed.
+const PREINST: &str = include_str!("../../../dist/deb/preinst");
 
 /// The `Depends` of zboot's Debian package: the tools zboot runs on an
 /// installed host. `dpkg -i` does not resolve them, so mmdebstrap installs
@@ -361,6 +365,9 @@ fn package(pieces: &[(PathBuf, String)], tree: &Path, deb: &Path) -> io::Result<
         ),
     )?;
     fs::set_permissions(&control, fs::Permissions::from_mode(0o644))?;
+    let preinst = tree.join("DEBIAN/preinst");
+    fs::write(&preinst, PREINST)?;
+    fs::set_permissions(&preinst, fs::Permissions::from_mode(0o755))?;
     let status = zfs_tools::engine::native::announced(
         Command::new("dpkg-deb")
             .args(["--root-owner-group", "--build"])
@@ -859,7 +866,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn repackaging_preserves_the_complete_notice_tree() {
+    fn repackaging_preserves_the_complete_notice_tree_and_the_preinst() {
         let scratch = Scratch::new();
         let docs = scratch.0.join("docs");
         fs::create_dir_all(docs.join("LICENCES/debian")).unwrap();
@@ -895,6 +902,14 @@ pub(crate) mod tests {
                 .unwrap(),
             b"component provenance"
         );
+        let preinst = Command::new("dpkg-deb")
+            .arg("-I")
+            .arg(&deb)
+            .arg("preinst")
+            .output()
+            .unwrap();
+        assert!(preinst.status.success());
+        assert_eq!(preinst.stdout, PREINST.as_bytes());
     }
 
     #[test]

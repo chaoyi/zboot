@@ -822,13 +822,25 @@ struct FakeDisk {
     after: DiskReview,
     calls: Vec<String>,
     labelclear_works: bool,
+    fail_sync: Option<String>,
     /// The controller's sanitize changes the bytes (else it only reports).
     sanitize_erases: bool,
+    /// The disk node's page cache where it differs from the medium: buffered
+    /// reads see this image, uncached reads the medium.
+    cached: Option<Vec<u8>>,
 }
 impl FakeDisk {
     fn image(&mut self, path: &str) -> (&mut Vec<u8>, u64) {
         let offset = self.offsets.get(path).copied().unwrap_or(0);
         (self.bytes.get_mut(&self.disk).unwrap(), offset)
+    }
+    fn copy(image: &[u8], at: u64, buffer: &mut [u8]) -> Result<(), Error> {
+        let at = at as usize;
+        let bytes = image
+            .get(at..at + buffer.len())
+            .ok_or_else(|| refuse("failed disk read"))?;
+        buffer.copy_from_slice(bytes);
+        Ok(())
     }
 }
 impl Nvme for FakeDisk {
@@ -859,6 +871,13 @@ impl Effects for FakeDisk {
     fn claim(&mut self, path: &str, _number: &str) -> Result<String, Error> {
         self.calls.push(format!("claim {path}"));
         Ok(path.into())
+    }
+    fn sync(&mut self, claim: &String) -> Result<(), Error> {
+        self.calls.push(format!("sync {claim}"));
+        if self.fail_sync.as_ref() == Some(claim) {
+            return Err(refuse("injected sync failure"));
+        }
+        Ok(())
     }
     fn reread(&mut self, claim: &String) -> Result<(), Error> {
         self.calls.push(format!("reread {claim}"));
@@ -897,13 +916,18 @@ impl Effects for FakeDisk {
         Ok(())
     }
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
-        let (image, base) = self.image(path);
-        let at = (base + offset) as usize;
-        let bytes = image
-            .get(at..at + buffer.len())
-            .ok_or_else(|| refuse("failed disk read"))?;
-        buffer.copy_from_slice(bytes);
-        Ok(())
+        let base = self.offsets.get(path).copied().unwrap_or(0);
+        let image = self.cached.as_ref().unwrap_or(&self.bytes[&self.disk]);
+        Self::copy(image, base + offset, buffer)
+    }
+    fn readback_at(
+        &mut self,
+        disk: &DiskIdentity,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        assert_eq!(disk.path, self.disk);
+        Self::copy(&self.bytes[&self.disk], offset, buffer)
     }
 }
 
@@ -943,7 +967,9 @@ fn fake_disk(labels_at: &[u64], labelclear_works: bool) -> (FakeDisk, DiskReview
         after,
         calls: Vec::new(),
         labelclear_works,
+        fail_sync: None,
         sanitize_erases: true,
+        cached: None,
     };
     (fake, review)
 }
@@ -998,28 +1024,108 @@ fn unknown_unreadable_and_unbounded_original_labels_cannot_prove_erasure() {
     assert!(fake.calls.is_empty());
 }
 
+/// The disk's page cache keeps a page as it was read while anything holds the
+/// disk or one of its partitions open; ZFS and a partition's writers change
+/// the medium past it. Only the medium says whether the old pool is there.
 #[test]
-fn native_original_label_reads_use_saved_disk_offsets_and_do_not_write() {
+fn original_labels_are_read_from_the_medium_not_the_disk_cache() {
+    let start = 4 * LABEL;
+    let regions = [Extent {
+        path: "/dev/vdd1".into(),
+        start,
+        bytes: 8 * LABEL,
+    }];
+    let image = |labels: &[u64]| fake_disk(labels, true).0.bytes["/dev/vdd"].clone();
+    for offset in [0, LABEL, 6 * LABEL, 7 * LABEL] {
+        // The ranges were read while clear and a pool was created there
+        // afterwards: the cache shows no label, and the pool exists.
+        let (mut fake, review) = fake_disk(&[start + offset], true);
+        fake.cached = Some(image(&[]));
+        assert!(labels_present_with(&review.identity, &regions, &mut fake).unwrap());
+        // The label was cleared through its partition: the cache still
+        // shows it, and the pool is gone.
+        let (mut fake, review) = fake_disk(&[], true);
+        fake.cached = Some(image(&[start + offset]));
+        assert!(!labels_present_with(&review.identity, &regions, &mut fake).unwrap());
+        assert!(fake.calls.is_empty(), "the probe must be read-only");
+    }
+    // A medium that cannot be read proves nothing, whatever the cache holds.
+    let (mut fake, review) = fake_disk(&[], true);
+    fake.cached = Some(image(&[]));
+    fake.bytes
+        .get_mut("/dev/vdd")
+        .unwrap()
+        .truncate((start + LABEL) as usize);
+    assert!(labels_present_with(&review.identity, &regions, &mut fake).is_err());
+}
+
+/// The native read is of the reviewed block device alone. A regular file at
+/// its path proves nothing: it must never read as an erased disk.
+#[test]
+fn native_original_label_reads_refuse_a_file_substituted_for_the_disk() {
     let scratch = Scratch::new();
     let path = scratch.0.join("original-disk.img");
     let start = 4 * LABEL;
     let (fake, mut review) = fake_disk(&[start + 7 * LABEL], true);
     let original = fake.bytes["/dev/vdd"].clone();
-    fs::write(&path, &original).unwrap();
     review.identity.path = path.to_str().unwrap().into();
     let regions = [Extent {
         path: "/dev/vanished-partition".into(),
         start,
         bytes: 8 * LABEL,
     }];
-    assert!(labels_present_with(&review.identity, &regions, &mut Native).unwrap());
-    assert_eq!(fs::read(&path).unwrap(), original);
-    let zero = vec![0; original.len()];
-    fs::write(&path, &zero).unwrap();
-    assert!(!labels_present_with(&review.identity, &regions, &mut Native).unwrap());
-    assert_eq!(fs::read(&path).unwrap(), zero);
-    fs::write(&path, []).unwrap();
-    assert!(labels_present_with(&review.identity, &regions, &mut Native).is_err());
+    for contents in [original.clone(), vec![0; original.len()], Vec::new()] {
+        fs::write(&path, &contents).unwrap();
+        assert!(labels_present_with(&review.identity, &regions, &mut Native).is_err());
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn post_erase_read_refuses_a_file_substituted_for_the_disk() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("ordinary-file");
+    fs::write(&path, [0; 4096]).unwrap();
+    let disk = identity(path.to_str().unwrap(), "8:32", String::new());
+    assert!(Native.readback_at(&disk, 0, &mut [0; 12]).is_err());
+}
+
+#[test]
+fn sector_reads_extract_exact_bytes_and_refuse_incomplete_evidence() {
+    use std::io::ErrorKind;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("sectors");
+    let mut disk = identity("/dev/vdd", "8:32", String::new());
+    for sector in [512, 4096] {
+        disk.logical_sector = sector;
+        disk.bytes = sector * 3;
+        let contents: Vec<u8> = (0..disk.bytes).map(|n| (n % 251) as u8).collect();
+        fs::write(&path, &contents).unwrap();
+        let file = fs::File::open(&path).unwrap();
+
+        for offset in [sector, sector - 4, disk.bytes - sector, disk.bytes - 12] {
+            let mut header = [0; 12];
+            read_sectors(&file, &disk, offset, &mut header).unwrap();
+            assert_eq!(header, contents[offset as usize..][..header.len()]);
+        }
+        for offset in [disk.bytes - 11, u64::MAX] {
+            assert_eq!(
+                read_sectors(&file, &disk, offset, &mut [0; 12])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        // The last header would fit, but the full sector read is short.
+        fs::write(&path, &contents[..contents.len() - 1]).unwrap();
+        assert_eq!(
+            read_sectors(&file, &disk, disk.bytes - sector, &mut [0; 8])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
 }
 
 #[test]
@@ -1039,11 +1145,14 @@ fn clearing_does_each_partition_then_the_disk_and_verifies_by_probing() {
             "claim /dev/vdd1",
             "zpool labelclear -f /dev/vdd1",
             "wipefs --all /dev/vdd1",
+            "claim /dev/vdd1",
+            "sync /dev/vdd1",
             "probe /dev/vdd1",
             "claim /dev/vdd",
             "wipefs --all /dev/vdd",
             "sgdisk --zap-all /dev/vdd",
             "claim /dev/vdd",
+            "sync /dev/vdd",
             "reread /dev/vdd",
             "plan /dev/vdd",
             "probe /dev/vdd",
@@ -1083,6 +1192,21 @@ fn clearing_does_each_partition_then_the_disk_and_verifies_by_probing() {
     assert!(execute(&review, &mut fake).is_err());
 }
 
+#[test]
+fn a_failed_writer_flush_stops_before_clear_verification() {
+    for path in ["/dev/vdd1", "/dev/vdd"] {
+        let (mut fake, review) = fake_disk(&[], true);
+        fake.fail_sync = Some(path.into());
+        assert!(
+            execute(&review, &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("injected sync failure")
+        );
+        assert_eq!(fake.calls.last().unwrap(), &format!("sync {path}"));
+    }
+}
+
 /// The captured XPG as the disk, planned by `select`, with its sanitize log
 /// queue as given.
 fn sanitize_review(scratch: &Scratch, logs: &[String]) -> (FakeDisk, DiskReview) {
@@ -1101,7 +1225,9 @@ fn sanitize_review(scratch: &Scratch, logs: &[String]) -> (FakeDisk, DiskReview)
         after,
         calls: Vec::new(),
         labelclear_works: true,
+        fail_sync: None,
         sanitize_erases: true,
+        cached: None,
     };
     (fake, review)
 }

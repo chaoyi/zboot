@@ -1871,6 +1871,51 @@ fn abandoning_before_wipe_preserves_the_intact_exported_peers_pair() {
     assert_pair_anchors_and_placement_stay(&fake);
 }
 
+/// An old pool that is still imported was not erased. Its pair stays without
+/// a read of the disk, whose label ranges may be unreadable or read as clear.
+#[test]
+fn abandoning_while_the_old_pool_is_imported_keeps_its_pair_without_reading_the_disk() {
+    let (mut fake, request) = paired_with_a();
+    let plan = plan(&mut fake, &request, ID).unwrap();
+    Run::start(&mut fake, &plan, &mut Vec::new()).unwrap();
+    let export = fake
+        .effects
+        .iter()
+        .position(|effect| effect == "export rpool")
+        .unwrap();
+    for changed in ["probe", "disk"] {
+        let mut fake = cut_paired_restore(export, Cut::Before);
+        assert_eq!(
+            list(&mut fake).unwrap().operations[0].step.as_deref(),
+            Some("erasing")
+        );
+        assert!(
+            super::Backend::view(&mut fake)
+                .unwrap()
+                .pool("rpool")
+                .is_some()
+        );
+        match changed {
+            "probe" => fake.label_probe_error = true,
+            _ => fake.disks[0].identity.serial = Some("REPLACED".into()),
+        }
+        let pair = value(&fake, "bpool/ROOT/debian", "zboot:pair");
+        let left = abandon(&mut fake, ID).unwrap().left;
+        assert!(pair.is_some(), "{changed}");
+        assert_eq!(
+            value(&fake, "bpool/ROOT/debian", "zboot:pair"),
+            pair,
+            "{changed}"
+        );
+        assert!(
+            !left.iter().any(|note| note.contains("is no longer paired")),
+            "{changed}: {left:?}"
+        );
+        assert_pair_anchors_and_placement_stay(&fake);
+        assert!(list(&mut fake).unwrap().operations.is_empty());
+    }
+}
+
 /// Abandoning after the wipe began: an erase whose outcome is unknown keeps
 /// the operation and the pair; a pair record that changed since the plan is
 /// reported and left as it is, never a reason to keep the operation.

@@ -62,13 +62,25 @@ def verdict(ev, check):
     check.equal(s.step('d-gpt').out.split(), ['absent', 'absent'], 'no primary or backup GPT header')
     check.equal(s.step('sentinel-after').out, SENTINEL, 'data between the metadata is not erased')
 
+    residual = s.step('n-residual-wipe')
+    check.equal(residual.rc, 4, 'residual ZFS metadata refuses completion after changes')
+    check.contains(residual.err, 'a ZFS label remains on /dev/nvme0n1p2 at byte 537919488',
+                   'the refused label is on the original p2 extent')
+    check.contains(s.step('n-valid-label').out, "name: 'e2envme'", 'the original label names the exported pool')
+    check.equal(s.step('n-residual-gpt').out.split(), ['absent', 'absent'], 'both GPT headers have been removed')
+    check.equal(s.step('n-residual-label').rc, 0, 'old extent retains a byte-identical copy of its first label')
+
+    before = [int(n) for n in s.step('n-labels-before').out.split()]
+    check(len(before) == 4 and all(before), 'all four exported labels are present in the buffered parent')
     n = s.step('n-preview').json['result']['method']
     check.equal((n['kind'], n['reason']), ('clear', 'no_sanitize'),
                 'QEMU NVMe reports no sanitize, so N gets metadata clearing')
-    check.equal(len(n['extents']), 1, 'the plan saved N\'s partition extent')
+    check.equal([(e['start'], e['bytes']) for e in n['extents']],
+                [(1 << 20, 512 << 20), (513 << 20, 128 << 20)], 'both reviewed NVMe extents are exact')
     nwipe = s.step('n-wipe').json
     check.equal(nwipe['result']['complete'], True, 'NVMe wipe complete')
     check.equal(nwipe['result']['method'], n, 'the NVMe wipe ran the reviewed method')
     check.equal(s.step('n-bare-review').json['result']['partitions'], [], 'no partitions on N')
+    check.equal(s.step('n-labels-after').out.split(), ['0'] * 4, 'all four old NVMe label payloads are zero')
     check.equal(s.step('n-blkid').rc, 2, 'blkid -p finds no signature on N')
     check.equal(s.step('n-gpt').out.split(), ['absent', 'absent'], 'no GPT header on N')
