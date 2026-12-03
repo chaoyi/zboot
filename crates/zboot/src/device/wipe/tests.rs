@@ -825,9 +825,6 @@ struct FakeDisk {
     fail_sync: Option<String>,
     /// The controller's sanitize changes the bytes (else it only reports).
     sanitize_erases: bool,
-    /// The disk node's page cache where it differs from the medium: buffered
-    /// reads see this image, uncached reads the medium.
-    cached: Option<Vec<u8>>,
 }
 impl FakeDisk {
     fn image(&mut self, path: &str) -> (&mut Vec<u8>, u64) {
@@ -915,11 +912,6 @@ impl Effects for FakeDisk {
         self.calls.push(format!("probe {path}"));
         Ok(())
     }
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
-        let base = self.offsets.get(path).copied().unwrap_or(0);
-        let image = self.cached.as_ref().unwrap_or(&self.bytes[&self.disk]);
-        Self::copy(image, base + offset, buffer)
-    }
     fn readback_at(
         &mut self,
         disk: &DiskIdentity,
@@ -969,7 +961,6 @@ fn fake_disk(labels_at: &[u64], labelclear_works: bool) -> (FakeDisk, DiskReview
         labelclear_works,
         fail_sync: None,
         sanitize_erases: true,
-        cached: None,
     };
     (fake, review)
 }
@@ -1022,41 +1013,6 @@ fn unknown_unreadable_and_unbounded_original_labels_cannot_prove_erasure() {
     }];
     assert!(labels_present_with(&review.identity, &outside, &mut fake).is_err());
     assert!(fake.calls.is_empty());
-}
-
-/// The disk's page cache keeps a page as it was read while anything holds the
-/// disk or one of its partitions open; ZFS and a partition's writers change
-/// the medium past it. Only the medium says whether the old pool is there.
-#[test]
-fn original_labels_are_read_from_the_medium_not_the_disk_cache() {
-    let start = 4 * LABEL;
-    let regions = [Extent {
-        path: "/dev/vdd1".into(),
-        start,
-        bytes: 8 * LABEL,
-    }];
-    let image = |labels: &[u64]| fake_disk(labels, true).0.bytes["/dev/vdd"].clone();
-    for offset in [0, LABEL, 6 * LABEL, 7 * LABEL] {
-        // The ranges were read while clear and a pool was created there
-        // afterwards: the cache shows no label, and the pool exists.
-        let (mut fake, review) = fake_disk(&[start + offset], true);
-        fake.cached = Some(image(&[]));
-        assert!(labels_present_with(&review.identity, &regions, &mut fake).unwrap());
-        // The label was cleared through its partition: the cache still
-        // shows it, and the pool is gone.
-        let (mut fake, review) = fake_disk(&[], true);
-        fake.cached = Some(image(&[start + offset]));
-        assert!(!labels_present_with(&review.identity, &regions, &mut fake).unwrap());
-        assert!(fake.calls.is_empty(), "the probe must be read-only");
-    }
-    // A medium that cannot be read proves nothing, whatever the cache holds.
-    let (mut fake, review) = fake_disk(&[], true);
-    fake.cached = Some(image(&[]));
-    fake.bytes
-        .get_mut("/dev/vdd")
-        .unwrap()
-        .truncate((start + LABEL) as usize);
-    assert!(labels_present_with(&review.identity, &regions, &mut fake).is_err());
 }
 
 /// The native read is of the reviewed block device alone. A regular file at
@@ -1227,7 +1183,6 @@ fn sanitize_review(scratch: &Scratch, logs: &[String]) -> (FakeDisk, DiskReview)
         labelclear_works: true,
         fail_sync: None,
         sanitize_erases: true,
-        cached: None,
     };
     (fake, review)
 }

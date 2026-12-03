@@ -177,8 +177,8 @@ pub(crate) trait Effects: Nvme {
     /// libblkid probe (`zboot-probe-signatures`): `Ok` only when it finds
     /// nothing.
     fn probe(&mut self, path: &str) -> Result<(), Error>;
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<(), Error>;
-    /// An uncached read of the reviewed disk: the evidence that a label is
+    /// An uncached read of the reviewed disk, the only way the wipe and
+    /// abandon read labels and GPT headers: whether one is there to clear,
     /// gone after an erase, or still there when a restore is abandoned.
     fn readback_at(
         &mut self,
@@ -278,15 +278,6 @@ impl Effects for Native {
     fn probe(&mut self, path: &str) -> Result<(), Error> {
         let output = crate::native_run::run_status(PROBE, &["--".into(), path.into()], 4096, 60)?;
         probe_result(path, output.status.code(), &output.stdout)
-    }
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
-        use std::os::unix::fs::{FileExt, OpenOptionsExt};
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .and_then(|file| file.read_exact_at(buffer, offset))
-            .map_err(|e| refuse(format!("cannot read {path} at {offset}: {e}")))
     }
     fn readback_at(
         &mut self,
@@ -1127,17 +1118,6 @@ const LABEL: u64 = 256 << 10;
 /// The offset of the first of the four ZFS labels in `start..start+bytes`
 /// whose packed config header (XDR nvlist, version 0, unique names) is
 /// present. A region too small for a vdev holds none.
-fn zfs_label(
-    effects: &mut impl Effects,
-    disk: &str,
-    start: u64,
-    bytes: u64,
-) -> Result<Option<u64>, Error> {
-    find_zfs_label(start, bytes, |offset, header| {
-        effects.read_at(disk, offset, header)
-    })
-}
-
 fn find_zfs_label(
     start: u64,
     bytes: u64,
@@ -1283,7 +1263,7 @@ fn sanitize<E: Effects>(
     drop(claim);
     bare(effects, disk)?;
     effects.probe(&disk.path)?;
-    let mut read = |offset, header: &mut [u8]| effects.read_at(&disk.path, offset, header);
+    let mut read = |offset, header: &mut [u8]| effects.readback_at(disk, offset, header);
     no_zfs_label(&disk.path, 0, disk.bytes, &mut read)?;
     no_gpt(disk, read)?;
     Ok(completion)
@@ -1303,7 +1283,8 @@ fn clear<E: Effects>(
             .find(|p| p.path == extent.path)
             .ok_or_else(|| refuse("a saved extent names no reviewed partition"))?;
         drop(effects.claim(&partition.path, &partition.device_number)?);
-        if zfs_label(effects, &disk.path, extent.start, extent.bytes)?.is_some() {
+        let mut read = |offset, header: &mut [u8]| effects.readback_at(disk, offset, header);
+        if find_zfs_label(extent.start, extent.bytes, &mut read)?.is_some() {
             effects.run("zpool", &words(&["labelclear", "-f", &partition.path]))?;
         }
         effects.run("wipefs", &words(&["--all", &partition.path]))?;
@@ -1321,7 +1302,8 @@ fn clear<E: Effects>(
         )?;
     }
     drop(effects.claim(&disk.path, &disk.device_number)?);
-    if zfs_label(effects, &disk.path, 0, disk.bytes)?.is_some() {
+    let mut read = |offset, header: &mut [u8]| effects.readback_at(disk, offset, header);
+    if find_zfs_label(0, disk.bytes, &mut read)?.is_some() {
         effects.run("zpool", &words(&["labelclear", "-f", &disk.path]))?;
     }
     effects.run("wipefs", &words(&["--all", &disk.path]))?;

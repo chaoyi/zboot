@@ -1092,8 +1092,9 @@ sanitize failure or an uncertain outcome refuses and never falls back.
   partitions, no signature found by `zboot-probe-signatures`, no ZFS label in
   the disk or any saved partition, no GPT header and an unchanged identity.
   The probe does not prove secure erasure. A system without it refuses every
-  erase plan. After metadata clearing the labels and GPT headers are read
-  from the medium, in whole sectors with direct reads. *Why:* the disk and
+  erase plan. Every ZFS label and GPT header the wipe reads, to decide
+  whether `zpool labelclear` is needed and to verify a clear or a sanitize,
+  is read from the medium, in whole sectors with direct reads. *Why:* the disk and
   each partition have separate page caches, and the disk's keeps a page as
   it was read for as long as anything holds the disk or a partition open,
   so it can still show a label that was cleared through its partition.
@@ -1302,7 +1303,12 @@ no open operation; no persistent writer epoch enforces this across builds.
   ([Guided restore](#guided-restore)). A pool moved off them since (`zpool
   replace`, or attach and detach) keeps a label there, and its pair; if that
   partition is then cleared by hand and the pool exported, the ranges read
-  as erased and abandon ends the pair of a pool that still exists.
+  as erased and abandon ends the pair of a pool that still exists. The
+  ranges are the partitions `lsblk` types `zfs_member` at the plan; with
+  none the plan refuses. *Why not leave every such pair to `zboot
+  unpair`:* after a real wipe that would leave a dead pair record behind
+  each interrupted restore, and the failure needs two deliberate manual
+  steps during one.
 - **Test coverage.** Results qualify only the exact source, runtime and
   application combination tested ([TESTING](TESTING.md#qualification)).
   Engine tests alone, with no acceptance case, cover `primary` and an
@@ -1311,7 +1317,10 @@ no open operation; no persistent writer epoch enforces this across builds.
   or holds a volume. No case pairs a mounted receiver or resumes an
   interrupted pair. Not yet run on hardware: `chroot`'s resolver copy,
   `deploy` without root, and RECOVERY's shell recipes for an older OpenZFS
-  and for an unread property.
+  and for an unread property. The direct label reads have run on 512-byte
+  sectors only (4096 is unit-tested), and never on a range that fails to
+  read. A sanitize is verified at the disk's own label and GPT positions,
+  not at its former partitions'.
 
 ### Open questions and follow-ups
 
@@ -1337,19 +1346,6 @@ no open operation; no persistent writer epoch enforces this across builds.
   with the plan's. The text preview does not print `volmode`.
 - No acceptance case clears a space limit (`quota=none`, `refquota=none`);
   STOCK-SYNC-NATIVE only sets one.
-- Should an abandon at the erase step end a pair on its label read at all?
-  Leaving each pending pair for `zboot unpair`, with a note of what was
-  read, would also cover a pool moved off its planned ranges (limitations
-  above). The label ranges a restore saves are the partitions `lsblk` types
-  `zfs_member`; binding the old pool's own leaves would not depend on that
-  probe, which reads through each partition's page cache.
-- The wipe's look for a label before `zpool labelclear`, and the sanitize
-  verification, still read through the disk's page cache, and sanitize does
-  not read the former partitions' label positions. For the clear, a stale
-  page costs a refusal after `wipefs` already ran, or a `labelclear` that
-  fails on a label already gone; its verification from the medium decides.
-  Not run: the direct reads on 4096-byte sectors, or on a range that fails
-  to read.
 - Not designed yet: non-Debian roots (kernel naming, `root=zfs:`, one QEMU case on a
   dracut root); reading boot environments without importing (`zdb -e`); signed
   UKIs under Secure Boot, where a key file on the ESP would need the same
