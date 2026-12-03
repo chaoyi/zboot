@@ -315,11 +315,16 @@ pub struct Block {
     pub device_number: String,
     #[serde(rename = "type")]
     pub kind: String,
-    pub size: u64,
-    #[serde(rename = "log-sec")]
-    pub logical_sector: u64,
-    #[serde(rename = "phy-sec")]
-    pub physical_sector: u64,
+    // lsblk prints `null` for a value it cannot read, as for a disk whose
+    // medium is not ready. Such a device stays in the inventory, so it cannot
+    // stop work on another one, and `geometry` keeps it from being admitted.
+    // The keys stay required.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub size: Option<u64>,
+    #[serde(rename = "log-sec", deserialize_with = "Option::deserialize")]
+    pub logical_sector: Option<u64>,
+    #[serde(rename = "phy-sec", deserialize_with = "Option::deserialize")]
+    pub physical_sector: Option<u64>,
     pub ro: bool,
     pub serial: Option<String>,
     pub wwn: Option<String>,
@@ -335,6 +340,13 @@ pub struct Block {
     pub mountpoints: Vec<Option<String>>,
     #[serde(default)]
     pub children: Vec<Block>,
+}
+impl Block {
+    /// Size and logical and physical sector sizes in bytes, or `None` when
+    /// lsblk could not read one of them.
+    pub fn geometry(&self) -> Option<(u64, u64, u64)> {
+        Some((self.size?, self.logical_sector?, self.physical_sector?))
+    }
 }
 const COLUMNS: &str = "PATH,MAJ:MIN,TYPE,SIZE,LOG-SEC,PHY-SEC,RO,SERIAL,WWN,MODEL,FSTYPE,LABEL,UUID,PARTUUID,PARTTYPE,PTUUID,MOUNTPOINTS";
 pub fn clean(value: &Option<String>) -> Option<String> {
@@ -386,13 +398,21 @@ fn admitted_image_loop(
     })
     .map_err(io_error)
 }
+fn unreadable_geometry(disk: &Block) -> Error {
+    refuse(format!(
+        "{}: its size or sector size cannot be read; its medium may not be ready",
+        disk.path
+    ))
+}
 fn identity_from(disk: &Block, sysfs: String) -> Result<DiskIdentity, Error> {
     let image = admitted_image_loop(disk, || Ok(sysfs.clone()))?;
+    let (bytes, logical_sector, physical_sector) =
+        disk.geometry().ok_or_else(|| unreadable_geometry(disk))?;
     if disk.kind != "disk" && !image
-        || disk.size == 0
-        || ![512, 4096].contains(&disk.logical_sector)
-        || !disk.size.is_multiple_of(disk.logical_sector)
-        || disk.physical_sector < disk.logical_sector
+        || bytes == 0
+        || ![512, 4096].contains(&logical_sector)
+        || !bytes.is_multiple_of(logical_sector)
+        || physical_sector < logical_sector
     {
         return Err(refuse("physical identity needs a supported whole disk"));
     }
@@ -407,9 +427,9 @@ fn identity_from(disk: &Block, sysfs: String) -> Result<DiskIdentity, Error> {
         path: disk.path.clone(),
         device_number: disk.device_number.clone(),
         sysfs_path: sysfs,
-        bytes: disk.size,
-        logical_sector: disk.logical_sector,
-        physical_sector: disk.physical_sector,
+        bytes,
+        logical_sector,
+        physical_sector,
         serial,
         wwn,
         model: clean(&disk.model),
@@ -424,12 +444,14 @@ fn review_from(landscape: &Landscape, path: &str, sysfs: String) -> Result<DiskR
     }
     let disk = matching[0];
     let image = admitted_image_loop(disk, || Ok(sysfs.clone()))?;
+    let (bytes, logical_sector, physical_sector) =
+        disk.geometry().ok_or_else(|| unreadable_geometry(disk))?;
     if disk.kind != "disk" && !image
         || disk.ro
-        || disk.size == 0
-        || ![512, 4096].contains(&disk.logical_sector)
-        || !disk.size.is_multiple_of(disk.logical_sector)
-        || disk.physical_sector < disk.logical_sector
+        || bytes == 0
+        || ![512, 4096].contains(&logical_sector)
+        || !bytes.is_multiple_of(logical_sector)
+        || physical_sector < logical_sector
     {
         return Err(refuse(
             "wipe requires a writable whole disk with a supported sector layout",
@@ -482,7 +504,7 @@ fn review_from(landscape: &Landscape, path: &str, sysfs: String) -> Result<DiskR
         partitions.push(Partition {
             path: d.path.clone(),
             device_number: d.device_number.clone(),
-            bytes: d.size,
+            bytes: d.size.ok_or_else(|| unreadable_geometry(d))?,
             partition_uuid: clean(&d.partuuid),
             filesystem: clean(&d.fstype),
             filesystem_uuid: clean(&d.uuid),
@@ -856,7 +878,7 @@ pub fn observe_partition(path: &str) -> Result<PartitionIdentity, Error> {
         partition: Partition {
             path,
             device_number: number,
-            bytes: part.size,
+            bytes: part.size.ok_or_else(|| unreadable_geometry(part))?,
             partition_uuid: clean(&part.partuuid),
             filesystem: clean(&part.fstype),
             filesystem_uuid: clean(&part.uuid),
@@ -1251,7 +1273,8 @@ pub fn describe_wipe(review: &DiskReview, token: &str) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
     pub path: String,
-    pub bytes: u64,
+    /// `None` when lsblk could not read the size.
+    pub bytes: Option<u64>,
     pub serial: Option<String>,
     pub model: Option<String>,
     pub method: Option<String>,
@@ -1442,6 +1465,75 @@ mod tests {
         );
         let text = describe_disk(&review(vec![disk()]).unwrap());
         assert!(text.contains("zfs_member pool-A\n"), "{text}");
+    }
+
+    #[test]
+    fn a_disk_whose_medium_is_not_ready_stays_in_the_inventory_and_is_never_admitted() {
+        // lsblk's shape with a failing USB stick hot-plugged as sdb: it read
+        // no geometry and printed null (deploy --image, 2026-11-22).
+        let unready = r#"{
+           "blockdevices": [
+              {
+                 "path": "/dev/sdb",
+                 "maj:min": "8:16",
+                 "type": "disk",
+                 "size": null,
+                 "log-sec": null,
+                 "phy-sec": null,
+                 "ro": false,
+                 "serial": "USB-MLC-16G",
+                 "wwn": null,
+                 "model": "MLC-16G",
+                 "fstype": null,
+                 "label": null,
+                 "uuid": null,
+                 "partuuid": null,
+                 "parttype": null,
+                 "ptuuid": null,
+                 "mountpoints": [
+                     null
+                 ]
+              }
+           ]
+        }"#;
+        let mut rows =
+            parse_landscape(unready).expect("an unready disk must not stop the inventory");
+        rows.blockdevices
+            .push(serde_json::from_value(disk()).unwrap());
+        let sysfs = || "/sys/devices/pci/block/vda".to_string();
+        let other = review_from(&rows, "/dev/vda", sysfs()).expect("another disk is reviewed");
+        assert_eq!(other.identity.bytes, 2147483648);
+        let unreadable = |path: &str, error: Error| {
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{path}: its size or sector size cannot be read")),
+                "{text}"
+            );
+        };
+        unreadable(
+            "/dev/sdb",
+            identity_from(&rows.blockdevices[0], sysfs()).unwrap_err(),
+        );
+        unreadable(
+            "/dev/sdb",
+            review_from(&rows, "/dev/sdb", sysfs()).unwrap_err(),
+        );
+        for key in ["size", "log-sec", "phy-sec"] {
+            let mut row = disk();
+            row[key] = serde_json::Value::Null;
+            let rows = landscape(vec![row]);
+            unreadable(
+                "/dev/vda",
+                identity_from(&rows.blockdevices[0], sysfs()).unwrap_err(),
+            );
+            unreadable(
+                "/dev/vda",
+                review_from(&rows, "/dev/vda", sysfs()).unwrap_err(),
+            );
+        }
+        let mut row = disk();
+        row["children"][0]["size"] = serde_json::Value::Null;
+        unreadable("/dev/vda1", review(vec![row]).unwrap_err());
     }
 
     #[test]

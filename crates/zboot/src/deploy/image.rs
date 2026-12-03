@@ -568,9 +568,12 @@ pub(crate) fn admit_loop(
     authority.verify(true)?;
     let sysfs = sysfs()?;
     if block.ro
-        || block.size != authority.disk.bytes
-        || block.logical_sector != authority.disk.logical_sector
-        || block.physical_sector != authority.disk.physical_sector
+        || block.geometry()
+            != Some((
+                authority.disk.bytes,
+                authority.disk.logical_sector,
+                authority.disk.physical_sector,
+            ))
         || sysfs != authority.disk.sysfs_path
         || device::clean(&block.serial).is_some()
         || device::clean(&block.wwn).is_some()
@@ -683,13 +686,16 @@ fn attach_native(file: Arc<OwnedFile>) -> io::Result<Attachment> {
         let [block] = candidates.as_slice() else {
             return Err(refuse("created loop inventory is missing or ambiguous"));
         };
+        let Some((bytes, logical_sector, physical_sector)) = block.geometry() else {
+            return Err(refuse("created loop's size or sector size cannot be read"));
+        };
         let disk = DiskIdentity {
             path: path.into(),
             device_number: number,
             sysfs_path: sysfs.to_string_lossy().into_owned(),
-            bytes: block.size,
-            logical_sector: block.logical_sector,
-            physical_sector: block.physical_sector,
+            bytes,
+            logical_sector,
+            physical_sector,
             serial: None,
             wwn: None,
             model: device::clean(&block.model),

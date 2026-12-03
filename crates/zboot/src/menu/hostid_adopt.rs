@@ -128,9 +128,40 @@ fn zfs_members(rows: &[Block], members: &mut Vec<String>) {
     }
 }
 
+/// Disks lsblk could not read the geometry of, as when a medium is not
+/// ready. Pure for tests. Such a disk could hide a pool label or a
+/// hibernation image, so neither the countdown nor automatic adoption
+/// proceeds past it; explicit writes still do, as the disk is never admitted.
+pub(super) fn unreadable_disks(rows: &[Block]) -> Vec<String> {
+    fn walk(rows: &[Block], disks: &mut Vec<String>) {
+        for row in rows {
+            if row.kind == "disk" && row.geometry().is_none() {
+                disks.push(row.path.clone());
+            }
+            walk(&row.children, disks);
+        }
+    }
+    let mut disks = Vec::new();
+    walk(rows, &mut disks);
+    disks
+}
+
+/// An adoption decided without an unreadable disk's labels is left to the
+/// operator. Pure for tests.
+pub(super) fn attend_unreadable(decision: Decision, unreadable: &[String]) -> Decision {
+    match decision {
+        Decision::Adopt { .. } if !unreadable.is_empty() => Decision::Attended(format!(
+            "{} could not be read (its medium may not be ready) and may hold active pools or a hibernation image; make sure the previous writer is stopped, then force-import one from the shell with zpool import -f",
+            listing(unreadable)
+        )),
+        other => other,
+    }
+}
+
 struct Observation {
     labels: Vec<Label>,
     images: Vec<String>,
+    unreadable: Vec<String>,
 }
 
 /// Read every ZFS member label and every hibernation image.
@@ -148,6 +179,7 @@ fn observe() -> Result<Observation> {
     Ok(Observation {
         labels,
         images: hibernation_images(&landscape.blockdevices),
+        unreadable: unreadable_disks(&landscape.blockdevices),
     })
 }
 
@@ -509,7 +541,10 @@ pub(super) fn automatic() -> std::result::Result<Import, Failure> {
     }
     let current = current().map_err(Failure::Unchanged)?;
     let observation = observe().map_err(Failure::Unchanged)?;
-    match decide(current, &observation.labels, &observation.images) {
+    match attend_unreadable(
+        decide(current, &observation.labels, &observation.images),
+        &observation.unreadable,
+    ) {
         Decision::NotNeeded => {
             let active = observation
                 .labels
@@ -651,11 +686,18 @@ pub(super) fn require_none(images: &[String]) -> Result<()> {
 
 /// Why the countdown must stay off now, rechecked when it would start.
 pub(crate) fn countdown_refusal() -> Option<String> {
-    let images = match observe_images() {
-        Ok(images) => images,
+    let rows = match device::observe_landscape() {
+        Ok(landscape) => landscape.blockdevices,
         Err(error) => return Some(format!("the devices are unreadable: {error}")),
     };
-    countdown_refusal_with(&images, adopted().as_ref())
+    let unreadable = unreadable_disks(&rows);
+    if !unreadable.is_empty() {
+        return Some(format!(
+            "{} could not be read (its medium may not be ready) and could hide a hibernation image",
+            listing(&unreadable)
+        ));
+    }
+    countdown_refusal_with(&hibernation_images(&rows), adopted().as_ref())
 }
 
 pub(super) fn countdown_refusal_with(
@@ -842,9 +884,9 @@ mod tests {
             path: path.into(),
             device_number: "8:0".into(),
             kind: kind.into(),
-            size: 1,
-            logical_sector: 512,
-            physical_sector: 512,
+            size: Some(1),
+            logical_sector: Some(512),
+            physical_sector: Some(512),
             ro: false,
             serial: None,
             wwn: None,
@@ -858,6 +900,34 @@ mod tests {
             mountpoints: Vec::new(),
             children,
         }
+    }
+
+    #[test]
+    fn an_unreadable_disk_stops_automatic_adoption_but_not_a_decision_without_it() {
+        let mut unready = block("/dev/sdb", "disk", None, vec![]);
+        unready.logical_sector = None;
+        let rows = [
+            block("/dev/sda", "disk", Some("zfs_member"), vec![]),
+            unready,
+        ];
+        let unreadable = unreadable_disks(&rows);
+        assert_eq!(unreadable, ["/dev/sdb"]);
+        let adopt = || Decision::Adopt {
+            hostid: 7,
+            pools: BTreeMap::new(),
+        };
+        assert!(matches!(
+            attend_unreadable(adopt(), &unreadable),
+            Decision::Attended(text) if text.contains("/dev/sdb could not be read")
+        ));
+        assert!(matches!(
+            attend_unreadable(adopt(), &[]),
+            Decision::Adopt { .. }
+        ));
+        assert!(matches!(
+            attend_unreadable(Decision::NotNeeded, &unreadable),
+            Decision::NotNeeded
+        ));
     }
 
     #[test]

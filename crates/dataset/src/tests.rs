@@ -80,11 +80,18 @@ else: raise ValueError(tool)
 "#;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+// One fixture at a time. A child another test thread spawns holds copies of
+// every descriptor until it execs, the fixture's lock file among them, and
+// the flock lives on in that copy after the test closes its own; its next
+// open then meets "another operation holds the dataset lock". Under host
+// load that window is long enough to fail most runs.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Fixture {
     dir: PathBuf,
     config: Config,
     native: Native,
     uid: u32,
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -105,6 +112,9 @@ impl Fixture {
 
     fn new() -> Self {
         use std::os::unix::fs::DirBuilderExt;
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let uid = rustix::process::getuid().as_raw();
         let dir = std::env::temp_dir().join(format!(
             "dataset-fixture-{}-{}",
@@ -140,6 +150,7 @@ impl Fixture {
             config,
             native,
             uid,
+            _serial: serial,
         }
     }
     fn run(&self, args: &[&str], require_closed: bool) -> Result<u8> {

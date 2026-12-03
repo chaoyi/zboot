@@ -454,7 +454,7 @@ mod tests {
         let dir = dir();
         let path = dir.join("writer.lock");
         drop(WriterLock::acquire_at(&path, "initialize", Duration::ZERO, |_| {}).unwrap());
-        let joined = WriterLock::join_at(&path, Duration::ZERO, |_| {}).unwrap();
+        let joined = WriterLock::join_at(&path, RELEASED, |_| {}).unwrap();
         let mut child = lock_child(Some(&joined), &dir.join("ready"));
         drop(joined);
         assert!(matches!(

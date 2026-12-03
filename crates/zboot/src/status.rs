@@ -116,7 +116,8 @@ pub struct DiskSummary {
     path: String,
     model: Option<String>,
     serial: Option<String>,
-    size: u64,
+    /// `None` when lsblk could not read the size.
+    size: Option<u64>,
 }
 
 fn attached_disks() -> Result<Vec<DiskSummary>, Box<dyn std::error::Error>> {
@@ -855,7 +856,7 @@ impl Status {
                     out,
                     "  {}  {}  {}  serial {}",
                     esc(&disk.path),
-                    crate::device::size(disk.size),
+                    disk.size.map_or("size unknown".into(), crate::device::size),
                     esc(disk.model.as_deref().unwrap_or("-")),
                     esc(disk.serial.as_deref().unwrap_or("-"))
                 );
@@ -922,7 +923,8 @@ impl Status {
                     out,
                     "  {}  {}  model {}  serial {}  {}",
                     esc(&disk.path),
-                    crate::device::size(disk.bytes),
+                    disk.bytes
+                        .map_or("size unknown".into(), crate::device::size),
                     esc(disk.model.as_deref().unwrap_or("-")),
                     esc(disk.serial.as_deref().unwrap_or("-")),
                     esc(disk

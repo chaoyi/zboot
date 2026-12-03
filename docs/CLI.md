@@ -260,7 +260,7 @@ Attention
 ```
 
 The sections come in this order, empty ones left out; with nothing to show,
-`status` says so in one line. Spacing may vary. Short `status` reads ZFS state and the attached disks (path, size, model and serial) without mounting filesystems. It names each imported pool, summarizes its other datasets, and shows the snapshot count with commands for the full inventory. A BE marked `once` takes precedence over the persistent default when its pool is visible.
+`status` says so in one line. Spacing may vary. Short `status` reads ZFS state and the attached disks (path, size, model and serial) without mounting filesystems; a disk whose size cannot be read, as when its medium is not ready, shows `size unknown` (`null` with `--json`). It names each imported pool, summarizes its other datasets, and shows the snapshot count with commands for the full inventory. A BE marked `once` takes precedence over the persistent default when its pool is visible.
 
 - **Boot environments**: every one found on the imported pools, marked
   `running` and `default`, with its pair role or clone origin. A validated
