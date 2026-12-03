@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "dataset"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "zboot"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "clap",
  "libc",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "zboot-helpers"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "libc",
 ]
@@ -970,7 +970,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zfs-tools"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "libc",
  "rustix",
@@ -988,7 +988,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zsnap"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "chrono",
