@@ -1,21 +1,21 @@
-//! Open and release declared dataset trees through the installed storage helper.
-
-mod custody;
-mod key;
-mod native;
+//! Open and release declared dataset trees. This command runs as the declared
+//! owner; its root half, `dataset-root`, makes every storage change.
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use key::KeyBytes;
-use native::{Native, Source};
-use serde::{Deserialize, Serialize};
+use dataset::{
+    config::{self, Config, Dataset, REGISTRY, Tree},
+    custody::{self, Store},
+    key::KeyBytes,
+    observe::Native,
+    root,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{IsTerminal, Read},
-    os::unix::{fs::MetadataExt, io::AsFd},
+    collections::BTreeSet,
+    fs,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
 };
 
 #[derive(Parser)]
@@ -47,6 +47,15 @@ enum Action {
     },
     /// Show one physical state (0 open, 1 closed, 2 uncertain), or list states and holders.
     Status { name: Option<String> },
+    /// Snapshot the whole tree now (NAME's root @image-UTC, kept) and write
+    /// its raw recursive send stream to standard output, which must not be
+    /// a terminal. Open or closed, no key is needed.
+    Image {
+        /// Require this exact root.
+        #[arg(long)]
+        expect_root: Option<String>,
+        name: String,
+    },
 }
 
 #[derive(Args)]
@@ -70,203 +79,74 @@ enum Key {
     Stdin,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tree {
-    root: String,
-    mounts: Vec<String>,
-    #[serde(default)]
-    readonly_mounts: Vec<String>,
+/// One root-half operation. The root half reports its own failure.
+trait Privileged {
+    fn run(&mut self, args: &[String], key: Option<&KeyBytes>) -> Result<()>;
 }
 
-// The policy fields are configuration only. Receipts continue to contain Tree.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DatasetConfig {
-    root: String,
-    mounts: Vec<String>,
-    #[serde(default)]
-    readonly_mounts: Vec<String>,
-    password: Option<String>,
-    #[serde(default)]
-    login: bool,
-}
+/// The installed root half, through `sudo -n`.
+struct Sudo;
 
-#[derive(Deserialize)]
-#[serde(from = "DatasetConfig")]
-struct Dataset {
-    tree: Tree,
-    password: Option<String>,
-    login: bool,
-}
-
-impl From<DatasetConfig> for Dataset {
-    fn from(c: DatasetConfig) -> Self {
-        Self {
-            tree: Tree {
-                root: c.root,
-                mounts: c.mounts,
-                readonly_mounts: c.readonly_mounts,
-            },
-            password: c.password,
-            login: c.login,
+impl Privileged for Sudo {
+    fn run(&mut self, args: &[String], key: Option<&KeyBytes>) -> Result<()> {
+        let mut cmd = Command::new("/usr/bin/sudo");
+        cmd.args(["-n", "--", root::PROGRAM]).args(args);
+        // Without a supplied key, the root half may ask on this terminal.
+        cmd.stdin(if key.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        });
+        let mut child = zfs_tools::engine::native::announced(&mut cmd)
+            .spawn()
+            .context("starting the dataset root half")?;
+        let written = match key {
+            Some(bytes) => child
+                .stdin
+                .take()
+                .context("missing root half pipe")?
+                .write_all(bytes),
+            None => Ok(()),
+        };
+        // sudo or the root half prints its own refusal; a broken pipe after
+        // that refusal is not the cause.
+        if !child.wait()?.success() {
+            return Err(Reported.into());
         }
+        written.context("passing the key to the root half")
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    version: u32,
-    owner_uid: u32,
-    datasets: BTreeMap<String, Dataset>,
-}
-
-fn label(value: &str) -> Result<()> {
-    ensure!(
-        !value.is_empty()
-            && value.len() <= 128
-            && value.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid dataset or holder label"
-    );
-    Ok(())
-}
-
-fn within(name: &str, root: &str) -> bool {
-    name == root
-        || name
-            .strip_prefix(root)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-impl Config {
-    fn read(path: &Path, trusted_uid: u32, caller_uid: u32) -> Result<Self> {
-        let parent = path.parent().context("missing mapping directory")?;
-        let directory = std::fs::symlink_metadata(parent)?;
-        ensure!(
-            directory.is_dir() && directory.uid() == trusted_uid && directory.mode() & 0o022 == 0,
-            "dataset mapping directory is not protected"
-        );
-        let file = custody::open_file(path, false)?;
-        let m = file.metadata()?;
-        ensure!(
-            m.is_file()
-                && m.uid() == trusted_uid
-                && m.mode() & 0o022 == 0
-                && m.len() <= 1024 * 1024,
-            "dataset mapping is not a protected regular file"
-        );
-        let cfg: Self = serde_json::from_reader(file).context("invalid dataset mapping")?;
-        ensure!(
-            cfg.version == 1 && cfg.owner_uid == caller_uid,
-            "unsupported mapping version or caller is not the declared owner"
-        );
-        let mut roots = Vec::new();
-        for (name, entry) in &cfg.datasets {
-            let tree = &entry.tree;
-            ensure!(
-                !entry.login || entry.password.is_some(),
-                "login dataset needs a configured pass entry"
-            );
-            if let Some(password) = &entry.password {
-                ensure!(
-                    name != "secrets" && tree.root.rsplit('/').next() == Some(name.as_str()),
-                    "pass-backed names must identify their non-vault root"
-                );
-                label(
-                    password
-                        .strip_prefix("zfs/")
-                        .context("invalid dataset pass entry")?,
-                )?;
-            }
-            label(name)?;
-            zfs_tools::engine::validate_dataset_name(&tree.root)?;
-            ensure!(
-                tree.root.contains('/') && !tree.root.chars().any(char::is_whitespace),
-                "a declared root must be a filesystem below a pool"
-            );
-            ensure!(
-                !roots
-                    .iter()
-                    .any(|r: &&String| within(r, &tree.root) || within(&tree.root, r)),
-                "declared dataset trees overlap"
-            );
-            roots.push(&tree.root);
-            let mut names = BTreeSet::new();
-            for mount in &tree.mounts {
-                zfs_tools::engine::validate_dataset_name(mount)?;
-                ensure!(
-                    !mount.chars().any(char::is_whitespace)
-                        && within(mount, &tree.root)
-                        && names.insert(mount),
-                    "invalid or repeated member of {}",
-                    tree.root
-                );
-            }
-            let readonly: BTreeSet<_> = tree.readonly_mounts.iter().collect();
-            ensure!(
-                readonly.len() == tree.readonly_mounts.len() && readonly.is_subset(&names),
-                "readonly_mounts must be distinct declared mounts"
-            );
-        }
-        Ok(cfg)
+/// The root half has already printed why it failed.
+#[derive(Debug)]
+struct Reported;
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the root half failed")
     }
 }
+impl std::error::Error for Reported {}
 
-fn input(key: Key) -> Result<Source> {
-    let stdin = std::io::stdin();
-    match key {
-        Key::Prompt => Ok(Source::Prompt {
-            terminal: stdin.is_terminal(),
-        }),
-        Key::Stdin => {
-            ensure!(!stdin.is_terminal(), "--key stdin needs redirected input");
-            piped_key(File::from(stdin.as_fd().try_clone_to_owned()?))
-        }
-    }
-}
-
-fn piped_key(reader: impl Read) -> Result<Source> {
-    Ok(Source::Stdin(KeyBytes::read(reader)?))
-}
-
-fn run(cli: Cli) -> Result<u8> {
-    let uid = rustix::process::getuid().as_raw();
-    ensure!(
-        uid != 0 && rustix::process::geteuid().as_raw() == uid,
-        "dataset must run as its ordinary caller"
-    );
-    let cfg = Config::read(Path::new("/etc/zfs-tools/datasets.json"), 0, uid)?;
-    let runtime = PathBuf::from(format!("/run/user/{uid}"));
-    let callback = cli.action.uses_callback_environment();
-    let required = if callback {
-        match std::env::var("SAFE_REQUIRE_CLOSED") {
-            Err(std::env::VarError::NotPresent) => false,
-            Ok(v) if v == "1" => true,
-            _ => bail!("SAFE_REQUIRE_CLOSED must be 1 when present"),
-        }
-    } else {
-        false
-    };
-    execute(
-        cli.action,
-        &cfg,
-        &runtime,
-        uid,
-        &Native::system(),
-        required,
-        input,
-    )
+struct Front<'a> {
+    cfg: &'a Config,
+    native: &'a Native,
+    pass: &'a Path,
+    store_dir: &'a Path,
+    /// The owner of the root half's receipts.
+    store_owner: u32,
+    privileged: &'a mut dyn Privileged,
+    /// Whether standard input is a terminal.
+    terminal: bool,
+    /// Whether standard output is a terminal.
+    terminal_output: bool,
+    stdin: &'a dyn Fn() -> Result<KeyBytes>,
 }
 
 fn hold_name(holder: &str, instance: Option<&str>) -> Result<String> {
-    label(holder)?;
+    config::label(holder)?;
     match instance {
         Some(id) => {
-            label(id)?;
+            config::label(id)?;
             Ok(format!("{holder}@{id}"))
         }
         None => Ok(holder.to_owned()),
@@ -322,12 +202,9 @@ impl Selection {
             );
             let mut seen = BTreeSet::new();
             for name in &self.names {
-                let (label, entry) = cfg
-                    .datasets
-                    .get_key_value(name)
-                    .context("unknown dataset label")?;
+                let (label, entry) = cfg.entry(name)?;
                 if seen.insert(label) {
-                    entries.push((label.as_str(), entry));
+                    entries.push((label, entry));
                 }
             }
         }
@@ -339,146 +216,225 @@ impl Selection {
         }
         Ok(entries)
     }
+
+    /// The root half's selection arguments for one entry.
+    fn args(&self, verb: &str, name: &str, holder: &str) -> Vec<String> {
+        let mut args = vec![verb.into(), name.into(), "--as".into(), holder.into()];
+        if let Some(root) = &self.expect_root {
+            args.extend(["--expect-root".into(), root.clone()]);
+        }
+        args
+    }
 }
 
-fn execute(
-    action: Action,
-    cfg: &Config,
-    runtime: &Path,
-    uid: u32,
-    native: &Native,
-    required: bool,
-    read: impl Fn(Key) -> Result<Source>,
-) -> Result<u8> {
-    let instance = if action.uses_callback_environment() {
-        match std::env::var("SAFE_HOLD_ID") {
-            Ok(id) => Some(id),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(_) => bail!("invalid SAFE_HOLD_ID"),
+impl Front<'_> {
+    fn execute(&mut self, action: Action, required: bool) -> Result<u8> {
+        let instance = if action.uses_callback_environment() {
+            match std::env::var("SAFE_HOLD_ID") {
+                Ok(id) => Some(id),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => bail!("invalid SAFE_HOLD_ID"),
+            }
+        } else {
+            None
+        };
+        match action {
+            Action::Open {
+                key,
+                if_open,
+                all,
+                selection,
+            } => {
+                let entries = selection.entries(self.cfg, all)?;
+                if key.is_some() {
+                    ensure!(
+                        selection.holder.is_some()
+                            && selection.names.len() == 1
+                            && selection.expect_root.is_none(),
+                        "--key requires one explicit dataset and --as HOLDER"
+                    );
+                } else {
+                    ensure!(
+                        entries.iter().all(|(_, e)| e.password.is_some()),
+                        "a named open requires a configured dataset pass entry"
+                    );
+                }
+                ensure!(
+                    !if_open || selection.names.len() == 1,
+                    "--if-open requires one named dataset"
+                );
+                ensure!(
+                    !required || matches!(key, Some(Key::Prompt)),
+                    "a fresh open requires --key prompt"
+                );
+                let holder = hold_name(
+                    selection.holder.as_deref().unwrap_or("login"),
+                    instance.as_deref(),
+                )?;
+                for (name, entry) in entries {
+                    let mut args = selection.args("open", name, &holder);
+                    if required {
+                        args.push("--require-closed".into());
+                    }
+                    let supplied = match key {
+                        Some(Key::Prompt) => {
+                            args.extend(["--key".into(), "prompt".into()]);
+                            None
+                        }
+                        Some(Key::Stdin) => {
+                            ensure!(!self.terminal, "--key stdin needs redirected input");
+                            // Bind the key to the incarnation seen before it was read.
+                            let target = self.native.observe(&entry.tree)?.key_target(&entry.tree);
+                            args.extend([
+                                "--key".into(),
+                                "stdin".into(),
+                                "--key-for".into(),
+                                target,
+                            ]);
+                            Some((self.stdin)()?)
+                        }
+                        None if if_open => {
+                            args.push("--if-open".into());
+                            None
+                        }
+                        None => {
+                            args.push("--pass".into());
+                            self.pass_key(entry, &mut args)?
+                        }
+                    };
+                    self.privileged
+                        .run(&args, supplied.as_ref())
+                        .map_err(|e| annotate(e, "opening", name))?;
+                }
+                Ok(0)
+            }
+            Action::Close { selection } => {
+                let entries = selection.entries(self.cfg, false)?;
+                if selection.holder.is_some() && selection.expect_root.is_none() {
+                    ensure!(
+                        selection.names.len() == 1,
+                        "explicit close requires one named dataset"
+                    );
+                }
+                let holder = hold_name(
+                    selection.holder.as_deref().unwrap_or("login"),
+                    instance.as_deref(),
+                )?;
+                let mut failures = Vec::new();
+                for (name, _) in entries {
+                    if let Err(e) = self
+                        .privileged
+                        .run(&selection.args("close", name, &holder), None)
+                    {
+                        failures.push(annotate(e, "closing", name));
+                    }
+                }
+                match failures.len() {
+                    0 => Ok(0),
+                    1 => Err(failures.remove(0)),
+                    _ if failures.iter().all(|e| e.is::<Reported>()) => Err(Reported.into()),
+                    _ => bail!(
+                        "{}",
+                        failures
+                            .iter()
+                            .map(|e| format!("{e:#}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                }
+            }
+            Action::Image { expect_root, name } => {
+                let (label, entry) = self.cfg.entry(&name)?;
+                ensure!(
+                    expect_root
+                        .as_ref()
+                        .is_none_or(|root| *root == entry.tree.root),
+                    "expected root differs from the named dataset"
+                );
+                ensure!(
+                    !self.terminal_output,
+                    "an image is a raw stream: redirect standard output to its reader"
+                );
+                let mut args = vec!["image".to_owned(), label.to_owned()];
+                if let Some(root) = expect_root {
+                    args.extend(["--expect-root".into(), root]);
+                }
+                self.privileged
+                    .run(&args, None)
+                    .map_err(|e| annotate(e, "imaging", label))?;
+                Ok(0)
+            }
+            Action::Status { name: Some(name) } => {
+                let (label, entry) = self.cfg.entry(&name)?;
+                let (state, _) = dataset_status(
+                    &Store::reader(self.store_dir, self.store_owner, label)?,
+                    self.native,
+                    &entry.tree,
+                )?;
+                println!("{state}");
+                Ok(u8::from(state == "closed"))
+            }
+            Action::Status { name: None } => {
+                let mut code = 0;
+                for (name, entry) in &self.cfg.datasets {
+                    let status = Store::reader(self.store_dir, self.store_owner, name)
+                        .and_then(|store| dataset_status(&store, self.native, &entry.tree));
+                    match status {
+                        Ok((state, holders)) => println!(
+                            "{name}\t{state}\t{}",
+                            if holders.is_empty() {
+                                "-".into()
+                            } else {
+                                holders.join(",")
+                            }
+                        ),
+                        Err(error) => {
+                            println!("{name}\tuncertain\t-");
+                            eprintln!("dataset: {name}: {error:#}");
+                            code = 2;
+                        }
+                    }
+                }
+                Ok(code)
+            }
         }
+    }
+
+    /// A closed tree's pass-backed key, read as this user. An already loaded
+    /// key needs none; the root half rechecks under its lock.
+    /// The root half loads it only into the incarnation observed here.
+    fn pass_key(&self, entry: &Dataset, args: &mut Vec<String>) -> Result<Option<KeyBytes>> {
+        let view = self.native.observe(&entry.tree)?;
+        if view.key {
+            return Ok(None);
+        }
+        let password = entry
+            .password
+            .as_deref()
+            .context("no configured dataset key")?;
+        let key = KeyBytes::from_pass(self.pass, password)?;
+        args.extend([
+            "--key".into(),
+            "stdin".into(),
+            "--key-for".into(),
+            view.key_target(&entry.tree),
+        ]);
+        Ok(Some(key))
+    }
+}
+
+/// Name the tree on an error this process produced. The root half's own
+/// errors already name it and were printed.
+fn annotate(error: anyhow::Error, doing: &str, name: &str) -> anyhow::Error {
+    if error.is::<Reported>() {
+        error
     } else {
-        None
-    };
-    match action {
-        Action::Open {
-            key,
-            if_open,
-            all,
-            selection,
-        } => {
-            let entries = selection.entries(cfg, all)?;
-            if key.is_some() {
-                ensure!(
-                    selection.holder.is_some()
-                        && selection.names.len() == 1
-                        && selection.expect_root.is_none(),
-                    "--key requires one explicit dataset and --as HOLDER"
-                );
-            } else {
-                ensure!(
-                    entries.iter().all(|(_, e)| e.password.is_some()),
-                    "a named open requires a configured dataset pass entry"
-                );
-            }
-            ensure!(
-                !if_open || selection.names.len() == 1,
-                "--if-open requires one named dataset"
-            );
-            ensure!(
-                !required || matches!(key, Some(Key::Prompt)),
-                "a fresh open requires --key prompt"
-            );
-            let holder = hold_name(
-                selection.holder.as_deref().unwrap_or("login"),
-                instance.as_deref(),
-            )?;
-            for (name, entry) in entries {
-                let store = custody::Store::lock(runtime, uid, name)?;
-                let request = match key {
-                    Some(key) => custody::OpenKey::Explicit(read(key)?),
-                    None if if_open => custody::OpenKey::IfOpen,
-                    None => custody::OpenKey::Pass(
-                        entry
-                            .password
-                            .as_deref()
-                            .context("no configured dataset key")?,
-                    ),
-                };
-                custody::open(&store, native, &entry.tree, &holder, required, request)
-                    .map_err(|e| anyhow::anyhow!("opening {name}: {e:#}"))?;
-            }
-            Ok(0)
-        }
-        Action::Close { selection } => {
-            let entries = selection.entries(cfg, false)?;
-            if selection.holder.is_some() && selection.expect_root.is_none() {
-                ensure!(
-                    selection.names.len() == 1,
-                    "explicit close requires one named dataset"
-                );
-            }
-            let holder = hold_name(
-                selection.holder.as_deref().unwrap_or("login"),
-                instance.as_deref(),
-            )?;
-            let mut failures = Vec::new();
-            for (name, entry) in entries {
-                let close = || -> Result<()> {
-                    let store = custody::Store::lock(runtime, uid, name)?;
-                    custody::close(&store, native, &entry.tree, &holder)?;
-                    if selection.holder.is_none() || selection.expect_root.is_some() {
-                        let (state, _) = dataset_status(&store, native, &entry.tree)?;
-                        if state == "open" {
-                            eprintln!("{name}: released {holder}; storage remains open");
-                        }
-                    }
-                    Ok(())
-                };
-                if let Err(e) = close() {
-                    failures.push(format!("{name}: {e:#}"));
-                }
-            }
-            ensure!(failures.is_empty(), "{}", failures.join("; "));
-            Ok(0)
-        }
-        Action::Status { name: Some(name) } => {
-            let entry = cfg.datasets.get(&name).context("unknown dataset label")?;
-            let (state, _) = dataset_status(
-                &custody::Store::lock(runtime, uid, &name)?,
-                native,
-                &entry.tree,
-            )?;
-            println!("{state}");
-            Ok(u8::from(state == "closed"))
-        }
-        Action::Status { name: None } => {
-            let mut code = 0;
-            for (name, entry) in &cfg.datasets {
-                let result = custody::Store::lock(runtime, uid, name)
-                    .and_then(|store| dataset_status(&store, native, &entry.tree));
-                match result {
-                    Ok((state, holders)) => println!(
-                        "{name}\t{state}\t{}",
-                        if holders.is_empty() {
-                            "-".into()
-                        } else {
-                            holders.join(",")
-                        }
-                    ),
-                    Err(error) => {
-                        println!("{name}\tuncertain\t-");
-                        eprintln!("dataset: {name}: {error:#}");
-                        code = 2;
-                    }
-                }
-            }
-            Ok(code)
-        }
+        anyhow::anyhow!("{doing} {name}: {error:#}")
     }
 }
 
 fn dataset_status(
-    store: &custody::Store,
+    store: &Store,
     native: &Native,
     tree: &Tree,
 ) -> Result<(&'static str, Vec<String>)> {
@@ -506,11 +462,69 @@ fn dataset_status(
     }
 }
 
+/// The previous `dataset` kept receipts in the caller's runtime directory.
+/// The root half cannot see them, so its close would report success while
+/// a tree held there stays open.
+fn refuse_legacy_receipts(dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.with_context(|| format!("reading {}", dir.display()))?,
+    };
+    let mut held = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            held.push(path.display().to_string());
+        }
+    }
+    ensure!(
+        held.is_empty(),
+        "receipts of the previous dataset remain: {}. The trees they hold may still be open; \
+         close them with the previous version, or reboot, before using this one",
+        held.join(", ")
+    );
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    let uid = rustix::process::getuid().as_raw();
+    ensure!(
+        uid != 0 && rustix::process::geteuid().as_raw() == uid,
+        "dataset must run as its ordinary caller"
+    );
+    refuse_legacy_receipts(&PathBuf::from(format!("/run/user/{uid}/dataset")))?;
+    let cfg = Config::read(Path::new(REGISTRY), 0, uid)?;
+    let required = if cli.action.uses_callback_environment() {
+        match std::env::var("SAFE_REQUIRE_CLOSED") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(v) if v == "1" => true,
+            _ => bail!("SAFE_REQUIRE_CLOSED must be 1 when present"),
+        }
+    } else {
+        false
+    };
+    let native = Native::system();
+    Front {
+        cfg: &cfg,
+        native: &native,
+        pass: Path::new("/usr/bin/pass"),
+        store_dir: Path::new(custody::DIR),
+        store_owner: 0,
+        privileged: &mut Sudo,
+        terminal: std::io::stdin().is_terminal(),
+        terminal_output: std::io::stdout().is_terminal(),
+        stdin: &KeyBytes::from_stdin,
+    }
+    .execute(cli.action, required)
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => ExitCode::from(code),
         Err(why) => {
-            eprintln!("dataset: {why:#}");
+            if !why.is::<Reported>() {
+                eprintln!("dataset: {why:#}");
+            }
             ExitCode::from(2)
         }
     }

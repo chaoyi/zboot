@@ -66,7 +66,7 @@ in `dist/build.lock`, and:
 | `OUT/usr/sbin/zboot-probe-signatures` | the probe that verifies an erase, as the UKI carries it |
 | `OUT/usr/sbin/zboot-change-key` | restore's key relink helper (`lzc_change_key` FORCE_INHERIT/FORCE_NEW_KEY), as the UKI carries it |
 | `OUT/usr/lib/zboot/zboot.efi` | the zboot UKI |
-| `OUT/usr/lib/tmpfiles.d/zfs-tools.conf` | creates `/run/zfs-tools/writer.lock` at boot |
+| `OUT/usr/lib/tmpfiles.d/zfs-tools.conf` | creates `/run/zfs-tools/writer.lock` at boot, `root:root` 0600: only root writes ([DESIGN](DESIGN.md#writer-lock)) |
 | `OUT/usr/share/doc/zboot/` | project and bundled-component notices and component metadata |
 | `OUT/components.json` | exact Debian runtime input and source-package inventory |
 | `OUT/corresponding-source.tar.zst` | matching Debian source archives, vendored crates and project build inputs |

@@ -293,9 +293,15 @@ enum Kind {
     },
     LoadKey {
         root: DatasetTarget,
+        /// `-L prompt`: read the input whatever `keylocation` says by then.
+        stdin: bool,
     },
     UnloadKey {
         root: DatasetTarget,
+    },
+    Mount {
+        target: DatasetTarget,
+        readonly: bool,
     },
     Unmount {
         target: DatasetTarget,
@@ -445,13 +451,37 @@ impl<'a> Effect<'a> {
     pub fn load_key(root: &DatasetTarget, key: &'a [u8]) -> Result<Self, Error> {
         validate_input(key)?;
         Ok(Self {
-            kind: Kind::LoadKey { root: root.clone() },
+            kind: Kind::LoadKey {
+                root: root.clone(),
+                stdin: false,
+            },
+            input: Some(key),
+        })
+    }
+    /// `zfs load-key -L prompt NAME`: as `load_key`, but ZFS reads only the
+    /// input even if `keylocation` changes after admission, so a load proves
+    /// the supplied key.
+    pub fn load_key_from_input(root: &DatasetTarget, key: &'a [u8]) -> Result<Self, Error> {
+        validate_input(key)?;
+        Ok(Self {
+            kind: Kind::LoadKey {
+                root: root.clone(),
+                stdin: true,
+            },
             input: Some(key),
         })
     }
     /// `zfs unload-key NAME`: an encryption root.
     pub fn unload_key(root: &DatasetTarget) -> Self {
         Self::new(Kind::UnloadKey { root: root.clone() })
+    }
+    /// `zfs mount NAME`, or `zfs mount -o ro NAME` when `readonly`: a
+    /// filesystem at its own `mountpoint`, whose key is loaded.
+    pub fn mount(target: &DatasetTarget, readonly: bool) -> Self {
+        Self::new(Kind::Mount {
+            target: target.clone(),
+            readonly,
+        })
     }
     /// `zfs unmount NAME`, without `-f`: a filesystem.
     pub fn unmount(target: &DatasetTarget) -> Self {
@@ -550,8 +580,21 @@ impl<'a> Effect<'a> {
                 "zfs",
                 vec!["inherit".into(), key.clone(), target.name().into()],
             ),
-            Kind::LoadKey { root } => ("zfs", vec!["load-key".into(), root.name().into()]),
+            Kind::LoadKey { root, stdin: false } => {
+                ("zfs", vec!["load-key".into(), root.name().into()])
+            }
+            Kind::LoadKey { root, stdin: true } => {
+                ("zfs", words(&["load-key", "-L", "prompt", root.name()]))
+            }
             Kind::UnloadKey { root } => ("zfs", vec!["unload-key".into(), root.name().into()]),
+            Kind::Mount {
+                target,
+                readonly: false,
+            } => ("zfs", vec!["mount".into(), target.name().into()]),
+            Kind::Mount {
+                target,
+                readonly: true,
+            } => ("zfs", words(&["mount", "-o", "ro", target.name()])),
             Kind::Unmount { target } => ("zfs", vec!["unmount".into(), target.name().into()]),
             Kind::CreatePool {
                 name,
@@ -602,6 +645,7 @@ impl<'a> Effect<'a> {
                 | Kind::Inherit { .. }
                 | Kind::LoadKey { .. }
                 | Kind::UnloadKey { .. }
+                | Kind::Mount { .. }
                 | Kind::Unmount { .. }
                 | Kind::SyncPool { .. }
         )
@@ -1166,7 +1210,7 @@ fn bind(
         Kind::Inherit { target, key } => {
             inheritance(admission, target, &[key], s)?;
         }
-        Kind::LoadKey { root } => {
+        Kind::LoadKey { root, .. } => {
             admission.member(root)?;
             encryption_root(s, root)?;
             settled_keys(s, root.name())?;
@@ -1181,6 +1225,11 @@ fn bind(
             admission.member(root)?;
             encryption_root(s, root)?;
             settled_keys(s, root.name())?;
+        }
+        Kind::Mount { target, .. } => {
+            admission.member(target)?;
+            kind_of(s, target, DatasetKind::Filesystem)?;
+            settled(s, target.name())?;
         }
         Kind::Unmount { target } => {
             admission.member(target)?;

@@ -253,7 +253,7 @@ impl DatasetTarget {
 fn lock_error(error: lock::LockError) -> Error {
     let busy = match &error {
         lock::LockError::Busy { holder } => Some(holder.clone()),
-        lock::LockError::Io(_) => None,
+        lock::LockError::Io(_) | lock::LockError::NotRoot => None,
     };
     Error {
         busy,
@@ -291,8 +291,8 @@ impl WriterSession {
         native::with_writer_lock(&held, || run(self)).map_err(Error::from)
     }
 
-    /// Wait for the standard host writer lock. Delegated writers join the same
-    /// existing inode; an unavailable lock is a refusal.
+    /// Wait for the standard host writer lock. Only root writes: a caller that
+    /// is not root is refused at once; an unavailable lock is a refusal.
     pub fn acquire(purpose: &str) -> Result<Self, Error> {
         let held = lock::for_command("zfs-tools", purpose).map_err(lock_error)?;
         Ok(Self {
@@ -324,6 +324,22 @@ impl WriterSession {
     pub fn admit_guarded<'a>(
         &'a mut self,
         targets: &[DatasetTarget],
+        guard: impl FnMut() -> Result<(), Error> + 'a,
+    ) -> Result<CheckpointScope<'a>, Error> {
+        self.admit_guarded_with_readonly(targets, &[], guard)
+    }
+
+    /// [`Self::admit_guarded`] for a tree whose caller declares some members
+    /// read-only by the ZFS `readonly` property. Each name in `readonly` must
+    /// be one of `targets`; it is admitted with that property on only as an
+    /// unpaired dataset on a writable pool, with no pair record naming it or
+    /// a dataset above it. Every other read-only target is refused as by
+    /// `admit_guarded`. A scope that admits any only captures: its delete
+    /// review and apply refuse.
+    pub fn admit_guarded_with_readonly<'a>(
+        &'a mut self,
+        targets: &[DatasetTarget],
+        readonly: &[String],
         mut guard: impl FnMut() -> Result<(), Error> + 'a,
     ) -> Result<CheckpointScope<'a>, Error> {
         self.usable()?;
@@ -331,7 +347,7 @@ impl WriterSession {
         let scope = native::with_writer_lock(&self.held, || {
             guard()?;
             let observed = state::observe()?;
-            admit_state(targets, &observed).map_err(Error::from)
+            admit_state(targets, readonly, &observed).map_err(Error::from)
         })
         .map_err(Error::from)??;
         Ok(CheckpointScope {
@@ -602,10 +618,11 @@ pub(crate) fn bind_targets(
 }
 fn admit_state(
     targets: &[DatasetTarget],
+    readonly: &[String],
     observed: &state::NativeState,
 ) -> Result<SnapshotScope, engine::Error> {
     bind_targets(targets, observed)?;
-    SnapshotScope::plan_exact(
+    SnapshotScope::plan_exact_admitting_readonly(
         &observed.inspection,
         &observed.dataset_properties,
         &observed.pool_properties,
@@ -613,6 +630,7 @@ fn admit_state(
             .iter()
             .map(|target| target.name.clone())
             .collect::<Vec<_>>(),
+        readonly,
     )
 }
 fn bind_points(targets: &[DatasetTarget], points: &[SnapshotRef]) -> Result<(), Error> {
@@ -675,19 +693,32 @@ impl<B: capture::CaptureBackend> capture::CaptureBackend for Guarded<'_, B> {
         self.backend.capture_marker(point)
     }
 }
+impl<B> Guarded<'_, B> {
+    /// A scope that declares read-only members takes snapshots on them
+    /// only: what it deletes, it deletes through a scope without them.
+    fn deletes(&mut self) -> Result<(), engine::Error> {
+        if !self.scope.admitted_readonly().is_empty() {
+            return Err(engine::Error::Refused(format!(
+                "a scope declaring read-only members ({}) only captures; delete through a scope admitted without them",
+                self.scope.admitted_readonly().join(", ")
+            )));
+        }
+        self.check()
+    }
+}
 impl<B: delete::DeleteBackend> delete::DeleteBackend for Guarded<'_, B> {
     fn observe(&mut self) -> Result<state::NativeState, engine::Error> {
-        self.check()?;
+        self.deletes()?;
         let observed = self.backend.observe()?;
         self.bind(&observed)?;
         Ok(observed)
     }
     fn observe_point(&mut self, point: &SnapshotRef) -> Result<engine::Snapshot, engine::Error> {
-        self.check()?;
+        self.deletes()?;
         self.backend.observe_point(point)
     }
     fn destroy(&mut self, name: &str) -> Result<(), engine::Error> {
-        self.check()?;
+        self.deletes()?;
         self.backend.destroy(name)
     }
 }
@@ -1007,7 +1038,7 @@ mod tests {
     fn executed_outcome_json_bytes_are_pinned() {
         let created = r#"{"name":"tank/data@checkpoint","dataset_guid":"2","identity":{"pool_guid":"1","guid":"102","createtxg":"99","objsetid":"202"}}"#;
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for (mode, tail) in [
             (CaptureMode::Complete, r#""missing":[],"detail":null}"#),
             (
@@ -1325,7 +1356,7 @@ mod tests {
     fn exact_identity_and_kind_admission_includes_volumes() {
         let targets = targets();
         let observed = fixture();
-        let scope = admit_state(&targets, &observed).unwrap();
+        let scope = admit_state(&targets, &[], &observed).unwrap();
         assert_eq!(scope.datasets().len(), 1);
         assert_eq!(scope.datasets()[0].name, "tank/data");
         for field in 0..4 {
@@ -1337,7 +1368,7 @@ mod tests {
                 2 => id.createtxg = Txg::new(900),
                 _ => id.objsetid = ObjsetId::new(900),
             }
-            assert!(admit_state(&targets, &changed).is_err());
+            assert!(admit_state(&targets, &[], &changed).is_err());
         }
         let mut volume = observed;
         volume.inspection.datasets[3].kind = DatasetKind::Volume;
@@ -1348,16 +1379,174 @@ mod tests {
         let target = DatasetTarget::new("tank/volume", identity(4))
             .unwrap()
             .requiring_kind(DatasetKind::Volume);
-        assert!(admit_state(std::slice::from_ref(&target), &volume).is_ok());
-        assert!(admit_state(&[target.requiring_kind(DatasetKind::Filesystem)], &volume).is_err());
+        assert!(admit_state(std::slice::from_ref(&target), &[], &volume).is_ok());
+        assert!(
+            admit_state(
+                &[target.requiring_kind(DatasetKind::Filesystem)],
+                &[],
+                &volume
+            )
+            .is_err()
+        );
         assert!(validate_targets(&[]).is_err());
         assert!(validate_targets(&[targets[0].clone(), targets[0].clone()]).is_err());
     }
 
     #[test]
+    fn a_declared_read_only_member_is_admitted_only_unpaired_on_a_writable_pool() {
+        use crate::engine::management::{Endpoint, PAIR_PROPERTY, PairRecord, Role};
+        let targets = targets();
+        let names = ["tank/data".to_string()];
+        let mut observed = fixture();
+        observed
+            .pool_properties
+            .get_mut("tank")
+            .unwrap()
+            .insert("readonly".into(), property("off"));
+        observed.inspection.datasets[1].readonly = true;
+        // Undeclared, a read-only member is refused as before.
+        let undeclared = admit_state(&targets, &[], &observed).unwrap_err();
+        assert!(
+            undeclared.to_string().contains("is read-only"),
+            "{undeclared}"
+        );
+        // Declared, an unpaired one on a writable pool is admitted, and its
+        // revalidation admits it the same way.
+        let scope = admit_state(&targets, &names, &observed).unwrap();
+        scope
+            .revalidate(
+                &observed.inspection,
+                &observed.dataset_properties,
+                &observed.pool_properties,
+            )
+            .unwrap();
+        // A declared name outside the targets is not a scope.
+        assert!(admit_state(&targets, &["tank/data/child".into()], &observed).is_err());
+        // A pool imported read-only is refused.
+        let mut pool = observed.clone();
+        pool.pool_properties
+            .get_mut("tank")
+            .unwrap()
+            .insert("readonly".into(), property("on"));
+        assert!(admit_state(&targets, &names, &pool).is_err());
+        assert!(
+            scope
+                .revalidate(
+                    &pool.inspection,
+                    &pool.dataset_properties,
+                    &pool.pool_properties
+                )
+                .is_err()
+        );
+        // Its own pair record, from any source, refuses it: a fenced copy
+        // is read-only because it is a pair's secondary.
+        let record = PairRecord {
+            schema_version: 1,
+            pair_id: "8f9c2a4e-5b1d-4c3e-9a7f-1d2e3f4a5b6c".into(),
+            endpoint: Endpoint {
+                name: "tank/volume".into(),
+                identity: identity(4),
+            },
+            peer: Endpoint {
+                name: "tank/data".into(),
+                identity: identity(2),
+            },
+            role: Role::Primary,
+        };
+        let value = record.encode().unwrap();
+        let mut own = observed.clone();
+        own.dataset_properties.get_mut("tank/data").unwrap().insert(
+            PAIR_PROPERTY.into(),
+            NativeProperty {
+                value: value.clone(),
+                source: "inherited from tank".into(),
+            },
+        );
+        assert!(admit_state(&targets, &names, &own).is_err());
+        // So does another dataset's local record naming it as its peer.
+        let mut named = observed.clone();
+        named
+            .dataset_properties
+            .get_mut("tank/volume")
+            .unwrap()
+            .insert(
+                PAIR_PROPERTY.into(),
+                NativeProperty {
+                    value,
+                    source: "local".into(),
+                },
+            );
+        let refused = admit_state(&targets, &names, &named).unwrap_err();
+        assert!(refused.to_string().contains("part of a pair"), "{refused}");
+        // And one naming a dataset above it: a record covers its peer's
+        // tree, and the copy's own record may be gone already.
+        let mut above = observed.clone();
+        above.dataset_properties.insert(
+            "backup/x".into(),
+            BTreeMap::from([(
+                PAIR_PROPERTY.into(),
+                NativeProperty {
+                    value: PairRecord {
+                        endpoint: Endpoint {
+                            name: "backup/x".into(),
+                            identity: identity(9),
+                        },
+                        peer: Endpoint {
+                            name: "tank".into(),
+                            identity: identity(1),
+                        },
+                        ..record
+                    }
+                    .encode()
+                    .unwrap(),
+                    source: "local".into(),
+                },
+            )]),
+        );
+        let refused = admit_state(&targets, &names, &above).unwrap_err();
+        assert!(refused.to_string().contains("part of a pair"), "{refused}");
+        // Held now under another name than its record gives (renamed since),
+        // the record still refuses; and one that cannot be read refuses too.
+        let mut renamed = above.clone();
+        let moved = renamed.dataset_properties.remove("backup/x").unwrap();
+        renamed.dataset_properties.insert("backup/y".into(), moved);
+        let refused = admit_state(&targets, &names, &renamed).unwrap_err();
+        assert!(refused.to_string().contains("part of a pair"), "{refused}");
+        let mut unreadable = renamed;
+        unreadable
+            .dataset_properties
+            .get_mut("backup/y")
+            .unwrap()
+            .get_mut(PAIR_PROPERTY)
+            .unwrap()
+            .value = "{\"schema_version\":2}".into();
+        let refused = admit_state(&targets, &names, &unreadable).unwrap_err();
+        assert!(refused.to_string().contains("cannot be read"), "{refused}");
+        // A writable declared member needs none of this.
+        let mut writable = named;
+        writable.inspection.datasets[1].readonly = false;
+        assert!(admit_state(&targets, &names, &writable).is_ok());
+        // A scope that admitted one only captures: deleting through it is
+        // refused before anything is read or destroyed.
+        let mut fake = delete_fixture();
+        let points = [fake.state.inspection.snapshots.as_ref().unwrap()[0].point()];
+        fake.writes.clear();
+        let mut guard = || Ok(());
+        let mut adapter = Guarded {
+            backend: fake,
+            targets: &targets,
+            scope: &scope,
+            guard: &mut guard,
+        };
+        let refused = delete::plan_snapshots_with(&points, &mut adapter).unwrap_err();
+        assert!(refused.to_string().contains("only captures"), "{refused}");
+        assert!(adapter.backend.writes.is_empty());
+    }
+
+    #[test]
     fn capture_rechecks_identity_kind_and_management_before_effect() {
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for drift in 0..3 {
             let mut fake = Fake::default();
             match drift {
@@ -1389,7 +1578,7 @@ mod tests {
     #[test]
     fn lifecycle_guard_runs_immediately_before_effect_and_during_readback() {
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for refusal in [2, 3] {
             let mut checks = 0;
             let mut guard = || {
@@ -1430,7 +1619,7 @@ mod tests {
             targets()[0].clone(),
             DatasetTarget::new("tank/volume", identity(4)).unwrap(),
         ];
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for mode in [
             CaptureMode::Complete,
             CaptureMode::Partial,
@@ -1480,7 +1669,7 @@ mod tests {
     #[test]
     fn delete_review_refuses_protection_stale_points_and_outside_members() {
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for protection in 0..4 {
             let mut fake = delete_fixture();
             let points = [fake.state.inspection.snapshots.as_ref().unwrap()[0].point()];
@@ -1527,7 +1716,7 @@ mod tests {
     #[test]
     fn deletion_rechecks_new_protections_after_review_before_any_destroy() {
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for protection in 0..4 {
             let mut fake = delete_fixture();
             let points = [fake.state.inspection.snapshots.as_ref().unwrap()[0].point()];
@@ -1557,7 +1746,7 @@ mod tests {
     #[test]
     fn deletion_retains_reply_failure_and_stops_after_uncertain_or_partial_effect() {
         let targets = targets();
-        let scope = admit_state(&targets, &fixture()).unwrap();
+        let scope = admit_state(&targets, &[], &fixture()).unwrap();
         for mode in 0..3 {
             let mut fake = delete_fixture();
             let points: Vec<_> = fake

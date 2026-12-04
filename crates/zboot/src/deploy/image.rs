@@ -1043,6 +1043,7 @@ mod tests {
                 file: root.join("image"),
             },
             efi: root.join("missing.efi"),
+            booted: None,
             factory: Some(root.join("missing.tar")),
             overlay: Vec::new(),
             portable: false,

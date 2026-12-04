@@ -71,6 +71,12 @@ admission must bind and revalidate what it read.
 4. Use `admit_guarded` when an application must recheck its own lifecycle custody
    or idleness before observations/effects. The callback cannot provide a native
    backend, mutable ZFS state or executable commands to the library.
+   `admit_guarded_with_readonly` also admits the targets it names with the ZFS
+   `readonly` property on, each only unpaired on a writable pool: no
+   `zboot:pair` record of its own and none naming it or a dataset above it.
+   Its scope only captures; a delete review or apply through it is refused.
+   `dataset image` uses it for a tree whose declared read-only members keep
+   `readonly=on`.
 5. Capture through the borrowed exact scope, or obtain an in-memory `DeleteReview`
    and apply its matching loss token. Each operation performs fresh native
    revalidation. Neither scope borrowing nor a matching token replaces it.
@@ -84,7 +90,13 @@ and unsupported managed roles. Drop never silently deletes or releases data.
 The session reuses one exclusive host flock. Native mutating children inherit
 that exact open-file description so frontend death does not release the critical
 section beneath a still-running writer. This coordinates cooperating local
-writers, not raw external tools, application quiescence or another host.
+writers, not raw external tools, application quiescence or another host. Only
+root writes: the lock is `root:root` 0600, and a caller that is not root is
+refused at once. A root writer built on an earlier version of this library
+resets the lock to 0644 on every acquire, and a descriptor opened while it was
+0644 keeps working until closed, so the lock is root's alone once every such
+writer carries this rule and the host reboots
+([DESIGN](../../docs/DESIGN.md#writer-lock)).
 
 `WriterSession`, admitted scopes and deletion reviews are opaque and are not
 constructible from serialized private plans. Public identities and references
@@ -178,10 +190,11 @@ own wrong-disk proof. Key and passphrase bytes are borrowed, written once to
 the child's standard input (at most 4096 bytes, one pipe write) and never
 copied; zeroize them yourself.
 
-Each shape exists for a named caller in Fleet (paths in Fleet's
-`engine/fleet-data/src` unless noted):
+Each shape exists for a named caller: `dataset-root` in this repository's
+`crates/dataset`, or Fleet (paths in Fleet's `engine/fleet-data/src` unless
+noted):
 
-| Constructor | Argv | Fleet caller |
+| Constructor | Argv | Caller |
 |---|---|---|
 | `create_volume` | `zfs create -s -V SIZE -o volblocksize=N [-o K=V]... NAME` | `volume.rs` (VM volume create) |
 | `create_filesystem` | `zfs create -u [-o K=V]... NAME` | `preparation.rs` (`create_dataset`) |
@@ -191,8 +204,10 @@ Each shape exists for a named caller in Fleet (paths in Fleet's
 | `set_properties` | `zfs set -u K=V... NAME` (never `volsize`) | `preparation.rs` (`reconcile`), `placement/metadata.rs`, `placement/root.rs` (`set_noauto`), `bound_pool/adopt.rs` (`set_canmount_off`) |
 | `inherit_property` | `zfs inherit KEY NAME` | `placement/metadata.rs` (`InheritMountpoint`), `bound_pool/create.rs` (`clear_pending`, as `org.fleet:pending`) |
 | `load_key` | `zfs load-key NAME`, key on stdin | `bound_pool/unlock.rs` (through `create.rs` `run_load_key`) |
-| `unload_key` | `zfs unload-key NAME` | `bound_pool/root_unmount.rs` |
-| `unmount` | `zfs unmount NAME` | `bound_pool/root_unmount.rs` |
+| `load_key_from_input` | `zfs load-key -L prompt NAME`, key on stdin | `dataset-root` |
+| `unload_key` | `zfs unload-key NAME` | `bound_pool/root_unmount.rs`; `dataset-root` |
+| `mount` | `zfs mount [-o ro] NAME` | `dataset-root` |
+| `unmount` | `zfs unmount NAME` | `bound_pool/root_unmount.rs`; `dataset-root` |
 | `create_pool` | `zpool create [-o K=V]... [-O K=V]... NAME DEVICE`, passphrase on stdin | `bound_pool/create.rs` (`run_create`) |
 | `import_pool` | `zpool import -N -o cachefile=none -d LEAF GUID` | `bound_pool/native.rs` (`import`), `preparation.rs` (`import_pool`) |
 | `import_pool_readonly` | `zpool import -N -o readonly=on -o cachefile=none -d LEAF GUID` | `pool_access.rs` (DATA restore of a read-only bound pool) |

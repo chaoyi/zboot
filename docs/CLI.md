@@ -206,6 +206,40 @@ A disk must have a name to type, so these refuse to plan at all, even with
 `status --devices` gives the reason on each such disk's line.
 `deploy --image` creates its own loop device, which needs no typed name.
 
+### Choosing the disk
+
+`wipe`, `deploy` without `--image` and `restore SOURCE` may leave out DISK
+when stdin and stdout are a terminal and neither `--json` nor `--confirm` is
+given: at a host's terminal, in the menu, its shell and over menu SSH. They
+then list every whole disk with its model, serial and size and what it
+holds: each pool (imported or not, with its boot environments), each pair
+with a side there and that side's role, each ESP and whose loader it holds
+(in the menu, also whether the menu was booted from it), other filesystems
+and mounts. A disk the verb would refuse is listed with
+the reason and no number. Type the number of the disk; Enter cancels (exit
+3). The disk at that path is then looked at again: if it is gone, or its
+serial, WWN, model, size or device number differ from the list's (a USB
+disk swapped in may take the same `/dev/sdX`), the command refuses (exit 1)
+before any plan and nothing changes; run it again to choose. Otherwise the
+plan and the typed serial follow exactly as when DISK is given.
+Anywhere else DISK is required, and leaving it out is the usual usage error
+(exit 2). Wipe and deploy check a disk as their plan would; restore makes
+its whole plan for each disk.
+
+```
+Disks for wipe, which erases the disk:
+  1) /dev/nvme1n1  Samsung SSD 990 PRO 2TB, serial S7KHNJ0X123456, 1863.0 GiB
+       ESP /dev/nvme1n1p1: zboot's loader
+       pool bpool (not imported: only pairs recorded in an imported pool are shown)
+       bpool/ROOT/default: fenced copy of rpool/ROOT/default
+  -) /dev/nvme0n1  Samsung SSD 990 PRO 2TB, serial S7KHNJ0X654321, 1863.0 GiB
+       cannot be chosen: selected disk belongs to or backs imported pool rpool (through /dev/nvme0n1p2)
+       ESP /dev/nvme0n1p1: zboot's loader
+       pool rpool (imported): 41 datasets; boot environment rpool/ROOT/default
+       rpool/ROOT/default: working copy of bpool/ROOT/default
+Type the disk's number, or press Enter to cancel:
+```
+
 ## Output and exit status
 
 | Status | Meaning | `"mode"` with `--json` |
@@ -618,7 +652,7 @@ activates it.
 ```
 zboot factory TAR [--packages PKG,...] [--suite NAME]
               [--mirror URL] [--snapshot TIME]
-zboot deploy DISK (--tar TAR [--overlay OVERLAY]... [--be NAME] [--hostname NAME] | --empty)
+zboot deploy [DISK] (--tar TAR [--overlay OVERLAY]... [--be NAME] [--hostname NAME] | --empty)
              [--pool NAME] [--hostid HOSTID] [--esp SIZE | --esp-partition PART]
              [--swap SIZE] [--efi FILE]                                       †
 zboot deploy --image FILE (--tar TAR [--overlay OVERLAY]... [--be NAME] [--hostname NAME] | --empty)
@@ -628,8 +662,11 @@ zboot deploy (DISK | --image FILE) --portable --tar TAR [--overlay OVERLAY]...
 zboot deploy into POOL --tar TAR [--overlay OVERLAY]... [--be NAME] [--hostname NAME]
 zboot esp [--efi FILE]
 zboot esp PART... [--efi FILE]              † when it replaces a loader that is not zboot's
-zboot wipe DISK                                                               †
+zboot wipe [DISK]                                                             †
 ```
+
+DISK left out on a terminal lists the disks to choose from ([Choosing the
+disk](#choosing-the-disk)); a script names it.
 
 ### factory
 
@@ -710,8 +747,16 @@ default`, the tar's hostname, the running host's hostid (else a random one),
   fallback stays: choose another ESP, or remove the fallback yourself.
 - `--efi FILE` is the `zboot.efi` to install. The default is
   `../lib/zboot/zboot.efi` from the binary's directory
-  (`/usr/lib/zboot/zboot.efi` when installed). The zboot UKI ships none:
-  give `--efi FILE` there.
+  (`/usr/lib/zboot/zboot.efi` when installed). The zboot UKI ships none.
+  There, `deploy DISK --empty` without `--efi` installs the loader the menu
+  was booted from: the file the EFI stub recorded for this boot, on the ESP
+  it came from, as that file is now. It must be a zboot UKI, as `--efi`
+  must. deploy copies it into RAM (`/run/zboot/loader/SHA256.efi`) before it
+  plans, so DISK may hold that ESP. The plan names the file and ESP and
+  shows the copy's SHA-256, which the token binds. A boot that recorded no
+  loader file or ESP (a network boot), or a menu started by a boot manager,
+  which records its own file, needs `--efi FILE`. So do `--tar` and
+  `--image` in the UKI.
 - With DISK, `deploy` plans again on the erased disk, which must still be
   bare and unused, and goes on only if that plan binds what you confirmed.
 - An interrupted or failed deploy is not resumed and keeps no operation
@@ -874,7 +919,22 @@ written ([why](DESIGN.md#esp)).
 `wipe` erases a whole disk by one of two methods. The plan names the method,
 why it was chosen and everything it touches, and confirmation covers that
 method; `status --devices` shows the method beforehand. A disk that holds an
-imported pool or a mounted filesystem is refused.
+imported pool or a mounted filesystem is refused. Without DISK, on a
+terminal, it lists the disks to choose from ([Choosing the
+disk](#choosing-the-disk)).
+
+The plan's `Loses:` lines say in host terms what goes with the disk, as do
+`deploy DISK`'s: each pool by name, with its datasets and boot environments
+when it is imported; each ESP (named, not mounted: a plan takes no writer
+lock and must not disturb another zboot's erase; in the menu, the one it was
+booted from says so); each other filesystem; and, once each, the pairs with
+a side on the disk, whose other side keeps its pair record until `zboot
+unpair` on it. A pool that is not imported shows only the pairs recorded in
+an imported pool, and says so. If the pool state cannot be read, each pool
+says so in place of whether it is imported, and a line says pairs are not
+shown; if the disk itself
+cannot be looked at, the one line is `Loses: could not be determined
+(REASON)`. They are shown only; the token binds the disk's partitions.
 
 - **NVMe sanitize** of the disk's whole NVM subsystem, chosen only when that
   subsystem is the disk alone: crypto erase when the controller supports it,
@@ -897,7 +957,7 @@ what is visible and does not by itself prove secure erasure
 ## Recover
 
 ```
-zboot restore SOURCE DISK [--keep DATASET]... [--pool NAME] [--esp SIZE]
+zboot restore SOURCE [DISK] [--keep DATASET]... [--pool NAME] [--esp SIZE]
               [--swap SIZE]                                                   †
 zboot resume [ID]                       † when an erase is still ahead or the loss changed
 zboot abandon [ID]                                                            †
@@ -961,7 +1021,9 @@ zboot menu [--no-autoboot]                   the UKI's own start-up
   and connect from the controller as `root` at the displayed wired address
   (see [Getting in remotely](RECOVERY.md#getting-in-remotely)).
   FILE must hold at least one OpenSSH
-  public key and no key options. Without `--key` the menu waits, with no SSH.
+  public key, with no key option but `no-touch-required` on a FIDO key
+  (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`); the
+  plan marks such a key. Without `--key` the menu waits, with no SSH.
   `--menu` is required; a plain restart is `systemctl reboot`.
 - `boot` hands over to a boot environment with `kexec`. With no BE it takes
   the boot default, and refuses when there is none or more than one.

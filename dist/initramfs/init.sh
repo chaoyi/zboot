@@ -14,11 +14,11 @@ exec <"/dev/$ZBOOT_CONSOLE" >"/dev/$ZBOOT_CONSOLE" 2>&1
 mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || echo 'menu: run tmpfs mount failed'
 mkdir -p /run/lock
 /bin/busybox chmod 0755 / /run /run/lock
-# The shared inode exists before delegated writers can run. Never replace it.
+# The shared inode exists before any writer runs, root's alone. Never replace it.
 mkdir -p /run/zfs-tools
 /bin/busybox chmod 0755 /run/zfs-tools
 : >> /run/zfs-tools/writer.lock
-/bin/busybox chmod 0644 /run/zfs-tools/writer.lock
+/bin/busybox chmod 0600 /run/zfs-tools/writer.lock
 # Optional SSH custody: never replace an existing hierarchy or enable controllers.
 mkdir -p /sys/fs/cgroup
 if awk '$2 == "/sys/fs/cgroup" { found=1 } END { exit !found }' /proc/mounts; then

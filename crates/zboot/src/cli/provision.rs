@@ -11,6 +11,9 @@ struct WipePlan {
     review: crate::device::DiskReview,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<crate::device::DiskScope>,
+    /// What the erase loses, in host terms; shown, not bound by the token.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loses: Vec<String>,
 }
 
 impl WipePlan {
@@ -54,13 +57,14 @@ pub(super) fn wipe(
                 None => crate::device::plan(&disk)?,
             };
             Ok(WipePlan {
+                loses: crate::disk_use::observe_losses(&review.identity.path),
                 review,
                 scope: scope.clone(),
             })
         },
         WipePlan::token,
         |plan, token| {
-            let mut text = crate::device::describe_wipe(&plan.review, token);
+            let mut text = crate::device::describe_wipe(&plan.review, &plan.loses, token);
             if let Some(scope) = &plan.scope {
                 text.push_str(&scope.describe());
             }
@@ -97,10 +101,12 @@ pub(super) fn deploy(
         inv,
         consent,
         || {
-            Ok(match &scope {
+            let mut plan = match &scope {
                 Some(scope) => command::plan_scoped(&args, scope)?,
                 None => command::plan_with(&args, &mut command::Native)?,
-            })
+            };
+            plan.loses = crate::disk_use::observe_losses(&plan.wipe.identity.path);
+            Ok(plan)
         },
         command::consent,
         command::describe,

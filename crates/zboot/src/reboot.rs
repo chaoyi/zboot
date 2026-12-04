@@ -34,6 +34,9 @@ pub struct Review {
     pub target: PartitionIdentity,
     pub chosen: Chosen,
     pub fingerprints: Vec<String>,
+    /// The FIDO keys listed with `no-touch-required`, by fingerprint.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub no_touch_required: Vec<String>,
     pub authorized_keys_sha256: String,
     #[serde(skip)]
     keys: PublicKeys,
@@ -49,6 +52,7 @@ fn review(target: PartitionIdentity, chosen: Chosen, keys: PublicKeys) -> io::Re
         target,
         chosen,
         fingerprints: keys.fingerprints().to_vec(),
+        no_touch_required: keys.no_touch().to_vec(),
         authorized_keys_sha256: format!("{:x}", Sha256::digest(keys.authorized_keys())),
         keys,
     })
@@ -169,7 +173,7 @@ pub fn describe(review: &Review) -> String {
     let keys = if review.fingerprints.is_empty() {
         "no SSH; temporary menu wait".into()
     } else {
-        review.fingerprints.join(", ")
+        review.keys.shown().join(", ")
     };
     let chosen = match review.chosen {
         Chosen::Booted => "the ESP this system booted from",

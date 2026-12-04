@@ -15,6 +15,11 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
     #[command(subcommand)]
     pub(crate) command: Verb,
+    /// Set only by the disk choice's probe ([`super::pick::probe`]): DISK
+    /// holds a placeholder to be chosen from a list. A typed DISK never sets
+    /// it, whatever it says.
+    #[arg(skip)]
+    pub(crate) choose_disk: bool,
 }
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum Verb {
@@ -31,7 +36,8 @@ pub(crate) enum Verb {
         /// `deploy into POOL`; it takes none of the disk and image options.
         #[command(subcommand)]
         into: Option<DeployInto>,
-        /// Whole-disk device, e.g. /dev/disk/by-id/nvme-...
+        /// Whole-disk device, e.g. /dev/disk/by-id/nvme-... Left out on a
+        /// terminal, without --json or --confirm: choose from a numbered list.
         disk: Option<String>,
         /// Create a new image file, sized to its content; an existing file is
         /// refused. An image loses nothing, so it takes no --confirm.
@@ -40,7 +46,8 @@ pub(crate) enum Verb {
         /// No host identity, swap or boot default; read-only root with RAM writes.
         #[arg(long,conflicts_with_all=["hostid","swap","esp_partition","empty"])]
         portable: bool,
-        /// zboot UKI file (default: ../lib/zboot/zboot.efi from zboot's directory).
+        /// zboot UKI file (default: ../lib/zboot/zboot.efi from zboot's directory;
+        /// in the zboot UKI, DISK --empty takes the loader the menu was booted from).
         #[arg(long, value_name = "FILE")]
         efi: Option<std::path::PathBuf>,
         /// Root tar (`zboot factory` writes one); creates the BE POOL/ROOT/NAME.
@@ -94,7 +101,8 @@ pub(crate) enum Verb {
     Restore {
         /// `POOL/ROOT/BE` (snapshotted now; the running root only) or `BE@SNAP`.
         source: String,
-        /// Whole-disk device of A, e.g. /dev/disk/by-id/nvme-...
+        /// Whole-disk device of A, e.g. /dev/disk/by-id/nvme-... Left out on a
+        /// terminal, without --json or --confirm: choose from a numbered list.
         disk: String,
         /// A dataset root on A to keep, with its descendants; repeatable.
         #[arg(long = "keep", value_name = "DATASET")]
@@ -195,7 +203,8 @@ pub(crate) enum Verb {
     },
     /// Erase an unused whole disk: NVMe sanitize where that is safe, else clear its labels, signatures and partition tables.
     Wipe {
-        /// Whole-disk device path, preferably /dev/disk/by-id/...
+        /// Whole-disk device path, preferably /dev/disk/by-id/... Left out on a
+        /// terminal, without --json or --confirm: choose from a numbered list.
         disk: String,
         #[command(flatten)]
         consent: Consent,
@@ -1606,10 +1615,13 @@ mod tests {
                     continue;
                 }
                 let refs: Vec<_> = args.iter().map(String::as_str).collect();
-                assert!(
-                    Cli::parse_from_args(refs.iter().copied()).is_ok(),
-                    "{synopsis}\n  {refs:?}"
-                );
+                // A synopsis may leave out the disk a person picks from a
+                // numbered list; the picker completes exactly those lines.
+                let parsed = Cli::parse_from_args(refs.iter().copied()).or_else(|error| {
+                    let os: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+                    crate::cli::pick::probe(&os, &error).ok_or(error)
+                });
+                assert!(parsed.is_ok(), "{synopsis}\n  {refs:?}");
                 if args.get(1).is_some_and(|verb| verb == "deploy")
                     && args.get(2).is_some_and(|form| form == "into")
                 {

@@ -235,6 +235,7 @@ kills QEMU when the menu prints a phase, which lands at or after it.
 | esp | `ESP-NATIVE` | one `esp` batch writes zboot's two fixed paths and keeps loader ownership on both imported-pool disks, reports an old-name zboot loader as stale and leaves it, leaves rescue media alone, installs after a typed answer and meets an ESP that turns read-only late; the files read back after a cold boot |
 | deploy | `DEPLOY-NATIVE` | whole-disk `deploy` of the factory tar with a host overlay (a file and a hook): GPT, read-only import by GUID, `@factory` and `@deployed`, overlay owner and mode, identity; the deployed system then boots and erases a spare disk itself, with the probe its package installed |
 | deploy | `DEPLOY-INTO` | `deploy into` adds a bootable sibling and keeps the defaults; a power cut at `@factory`, `drop`, a retry and a UKI handoff |
+| deploy | `REBUILD-COPY-BY-HAND` | a pair's copy disk rebuilt by hand through the CLI: `unpair`, `zpool export` of the copy's pool, `wipe` and `deploy DISK --empty` each confirmed by its previewed token, `zpool import`, and the `sync` that creates and pairs the copy; `status --devices` shows the pair level and the new ESP carrying the shipped loader, and the plain `unpair`'s anchor left on the working copy; firmware then boots that ESP, where a bare `wipe` lists both disks with their pools and each side of the pair with its role and Enter cancels it, a `deploy --empty` preview without `--efi` takes the loader the menu was booted from, and the menu hands over to the other disk's boot default under the adopted hostid and changes no pair record or hold |
 | deploy | `RESCUE-STICK` | `deploy --image --portable` with `builtin:rescue`, booted on different machines: no host in the labels, console and SSH login, new host keys each boot, two copies of one image |
 | restore | `RESTORE-ABANDON-DROP-NATIVE` | `abandon` keeps the only copy held and marked; `drop` releases and destroys it |
 | restore | `RESTORE-ABANDON-LABEL-NATIVE` | `abandon` of a restore stopped at the erase step keeps the pair whose other side is A's old pool while that pool is there, although the disk's page cache still shows its label ranges as read before the pool was created: imported and intact, or exported with only its last label left on the medium, after which it imports again; and ends the pair once the wipe has cleared the pool |
@@ -247,7 +248,7 @@ kills QEMU when the menu prints a phase, which lands at or after it.
 | restore | `RESTORE-RETURNED-ERROR-NATIVE` | errors returned at two restore boundaries reach the CLI's cleanup |
 | efi | `EFI-HANDOFF-NATIVE` | the menu refuses B while A has a `canmount=on` child, still boots A, then boots B with its saved command line; each BE mounts only its own children |
 | efi | `EFI-FORK-ONCE` | a running Debian root arms a named fork, a key pauses its countdown, and two subsequent firmware boots mount the fork once and the original default next |
-| efi | `EFI-CONNECT` | one-boot ESP keys, login, the ten-minute expiry, `connect`'s one-time password, SSH repair, cleanup after the menu dies, and `reboot --menu` from the installed system |
+| efi | `EFI-CONNECT` | one-boot ESP keys (a FIDO key's `no-touch-required` reaches the menu's sshd; QEMU has no authenticator, so no login uses it), login, the ten-minute expiry, `connect`'s one-time password, SSH repair, cleanup after the menu dies, and `reboot --menu` from the installed system |
 | efi | `GUIDED-RESTORE-EFI-NATIVE` | a stick restores A in the menu; A then boots from its own ESP |
 | efi | `GUIDED-RESTORE-RESUME-BASE`, `-RELEASE`, `-PUBLISH` | the same with a power cut at `staged`, `erased` or `properties restored`, then `resume` from a fresh boot |
 | efi | `GUIDED-DIRTY-PORTABLE-MENU` | after power cuts leave A's and B's pools active, A's own UKI and the stick adopt the hostid and import both read-only without force |
@@ -260,13 +261,13 @@ The rules are DESIGN.md's; these cases exercise them natively.
 
 | Rule | QEMU |
 |---|---|
-| 1. No write to an in-use or unconfirmed disk | `WIPE-NATIVE`, `WIPE-SANITIZE-NATIVE`, `DEPLOY-NATIVE` (a wrong token exits 3, the disk unchanged), `ESP-NATIVE` |
+| 1. No write to an in-use or unconfirmed disk | `WIPE-NATIVE`, `WIPE-SANITIZE-NATIVE`, `DEPLOY-NATIVE` (a wrong token exits 3, the disk unchanged), `ESP-NATIVE`, `REBUILD-COPY-BY-HAND` |
 | 2. The UKI imports read-only and reopens a pool writable only after the answer | `GUIDED-RESTORE-EFI-NATIVE`, `GUIDED-DIRTY-PORTABLE-MENU` |
 | 3. Fence before the final capture; activate after a verified transfer | `PRIMARY-NATIVE`, `BOOT-PAIR-CYCLE-NATIVE` |
 | 4. Loss is exactly the approved scope | `LOSS-NATIVE`, `MOVE-BY-PAIR`, `PAIR-REFUSALS-NATIVE`, `TRANSFER-NATIVE`, `STOCK-SYNC-NATIVE`, `RESTORE-CHANGED-KEPT-NATIVE` |
 | 5. Interrupted operations resume or are abandoned; the record and keys live off the disk being erased | the restore cut cases, `RESTORE-ABANDON-LABEL-NATIVE`, `GUIDED-RESTORE-RESUME-*`, `RESTORE-KEYS-NATIVE`, `LOSS-NATIVE`, `FORK-NATIVE`, `DEPLOY-INTO`, `STOCK-SYNC-NATIVE` |
-| 6. One boot default per host; one reviewed `spl.spl_hostid` per handoff; hostid adoption | `EFI-HANDOFF-NATIVE`, `GUIDED-RESTORE-EFI-NATIVE`, `GUIDED-DIRTY-PORTABLE-MENU`, `RESTORE-READONLY-DEFAULT-NATIVE`, `MOVE-BY-PAIR` |
-| 7. Anchors stay held until a newer verified base exists | `BOOTSTRAP-NATIVE`, `PAIR-UNPAIR-NATIVE`, `STOCK-SYNC-NATIVE`, `RET-02-NATIVE` |
+| 6. One boot default per host; one reviewed `spl.spl_hostid` per handoff; hostid adoption | `EFI-HANDOFF-NATIVE`, `GUIDED-RESTORE-EFI-NATIVE`, `GUIDED-DIRTY-PORTABLE-MENU`, `RESTORE-READONLY-DEFAULT-NATIVE`, `MOVE-BY-PAIR`, `REBUILD-COPY-BY-HAND` |
+| 7. Anchors stay held until a newer verified base exists | `BOOTSTRAP-NATIVE`, `PAIR-UNPAIR-NATIVE`, `STOCK-SYNC-NATIVE`, `RET-02-NATIVE`, `REBUILD-COPY-BY-HAND` |
 | 8. A secondary, an inactive BE's children and staging never mount by themselves | `BOOT-PAIR-CYCLE-NATIVE`, `STOCK-SYNC-NATIVE` (no zvol device), `EFI-HANDOFF-NATIVE`, `DEPLOY-NATIVE`, `RESTORE-PROPERTIES-NATIVE`, `RESTORE-KEPT-MOUNTS-NATIVE` |
 
 QEMU's emulated NVMe has no Sanitize command, so `WIPE-NATIVE` takes metadata

@@ -429,7 +429,7 @@ fn execute(
             tar,
             overlay,
             be,
-            empty: _,
+            empty,
             pool,
             hostid,
             hostname,
@@ -437,28 +437,47 @@ fn execute(
             esp_partition,
             swap,
             consent,
-        } => provision::deploy(
-            crate::deploy::command::Args {
-                target: match (disk, image) {
-                    (Some(disk), None) => crate::deploy::command::Target::Disk { disk },
-                    (None, Some(file)) => crate::deploy::command::Target::Image { file },
-                    _ => return Err("deploy needs exactly one target".into()),
+        } => {
+            let target = match (disk, image) {
+                (Some(disk), None) => crate::deploy::command::Target::Disk { disk },
+                (None, Some(file)) => crate::deploy::command::Target::Image { file },
+                _ => return Err("deploy needs exactly one target".into()),
+            };
+            // The zboot UKI ships no loader: an empty disk gets the one it
+            // was booted from.
+            let booted = match (&efi, &target) {
+                (None, crate::deploy::command::Target::Disk { .. })
+                    if empty && super::access::Env::detect() == super::access::Env::Uki =>
+                {
+                    Some(crate::loader::booted()?)
+                }
+                _ => None,
+            };
+            let efi = match (efi, &booted) {
+                (Some(file), _) => file,
+                (None, Some(booted)) => booted.copy.efi.clone(),
+                (None, None) => crate::status::shipped_efi()?,
+            };
+            provision::deploy(
+                crate::deploy::command::Args {
+                    target,
+                    portable,
+                    efi,
+                    booted,
+                    factory: tar,
+                    overlay,
+                    be,
+                    pool,
+                    hostid,
+                    hostname,
+                    esp,
+                    esp_partition,
+                    swap,
                 },
-                portable,
-                efi: efi.map(Ok).unwrap_or_else(crate::status::shipped_efi)?,
-                factory: tar,
-                overlay,
-                be,
-                pool,
-                hostid,
-                hostname,
-                esp,
-                esp_partition,
-                swap,
-            },
-            consent,
-            inv,
-        )?,
+                consent,
+                inv,
+            )?
+        }
         Verb::FactoryFinish { root, stage } => crate::factory::finish_stage(&root, &stage)?,
         Verb::Factory {
             output,
@@ -888,9 +907,14 @@ where
 {
     let verbosity = InvocationVerbosity::new();
     zfs_tools::engine::effect::reset();
-    let cli = match Cli::parse_from_args(args) {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::parse_from_args(args.clone()) {
         Ok(cli) => cli,
-        Err(error) => return usage_exit(error),
+        // DISK left out on a terminal: run_parsed asks for it.
+        Err(error) => match super::pick::missing_disk(&args, &error, super::pick::terminal()) {
+            Some(cli) => cli,
+            None => return usage_exit(error),
+        },
     };
     run_parsed(cli, take, None, None, None, &verbosity)
 }
@@ -967,12 +991,17 @@ pub(crate) fn finish_menu_pre_execution(
     let _session = MenuEffects::new();
     let verbosity = InvocationVerbosity::new();
     let shortcut = words.len() == 1 && words[0].as_bytes().first().is_some_and(u8::is_ascii_digit);
-    let args = std::iter::once("zboot")
+    let args: Vec<std::ffi::OsString> = std::iter::once("zboot")
         .chain(shortcut.then_some("boot"))
-        .chain(words.iter().map(String::as_str));
-    let cli = match Cli::parse_from_args(args) {
+        .chain(words.iter().map(String::as_str))
+        .map(Into::into)
+        .collect();
+    let cli = match Cli::parse_from_args(args.clone()) {
         Ok(cli) => cli,
-        Err(error) => return usage_exit(error),
+        Err(error) => match super::pick::probe(&args, &error) {
+            Some(cli) => cli,
+            None => return usage_exit(error),
+        },
     };
     verbosity.apply(cli.verbose);
     finish(Err(error), None, cli.json, verb_name(&cli.command))
@@ -1009,6 +1038,9 @@ fn run_parsed(
             crate::menu::import_readonly_for_action()?;
         }
         resolve_targets(&mut cli.command, menu)?;
+        if super::pick::pending(&cli) {
+            super::pick::choose(&mut cli)?;
+        }
         inv.access = Access::of(environment, &cli.command, bindings.unwrap_or_default());
         inv.access.check()?;
         match lock_at(&cli.command) {

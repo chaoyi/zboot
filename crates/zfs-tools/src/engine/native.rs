@@ -164,6 +164,16 @@ pub fn run(program: &'static str, args: &[String]) -> Result<String, Error> {
     run_with_effect(program, args, false)
 }
 
+/// Execute one read-only query that must finish `within` from now. A child
+/// still running at the deadline is killed with its process group.
+pub fn run_within(
+    program: &'static str,
+    args: &[String],
+    within: std::time::Duration,
+) -> Result<String, Error> {
+    crate::engine::bounded::Query::new(within).run(program, args)
+}
+
 /// Execute a validated writer. A launched child may mutate before returning an
 /// error, so record the effect immediately after spawn and before waiting.
 pub fn run_mutating(program: &'static str, args: &[String]) -> Result<String, Error> {
@@ -292,19 +302,38 @@ fn parse_properties(
     // zboot:cmdline). Keep the other columns mandatory and do not relax the
     // shared table parser used for native identity/inventory observations.
     for line in output.strip_suffix('\n').unwrap_or(output).split('\n') {
-        let row: Vec<_> = line.split('\t').collect();
-        if row.len() != 4 || [0, 1, 3].iter().any(|&i| row[i].is_empty()) {
+        // A user property's value (its name has a colon) may hold a tab; no
+        // other column can (a name, a property name, and a source that names
+        // at most a dataset). So the value is everything between the second
+        // tab and the last. A native value with a tab (OpenZFS accepts one in
+        // a mountpoint) is still refused, as an extra column always was.
+        let row: Option<[&str; 4]> = line.split_once('\t').and_then(|(name, rest)| {
+            let (property, rest) = rest.split_once('\t')?;
+            let (value, source) = rest.rsplit_once('\t')?;
+            Some([name, property, value, source])
+        });
+        let Some(row) = row.filter(|row| {
+            [0, 1, 3].iter().all(|&i| !row[i].is_empty())
+                && (row[1].contains(':') || !row[2].contains('\t'))
+        }) else {
             return Err(parse_error(
                 subject,
                 "expected 4 tab-separated columns with nonempty name, property and source",
             ));
-        }
+        };
         if !expected.contains(row[0]) {
             return Err(Error::Inconsistent(
                 "properties outside requested native objects".into(),
             ));
         }
-        if row[1].chars().any(char::is_control) || row[3].chars().any(char::is_control) {
+        // The source is one of OpenZFS's fixed words or names the dataset a
+        // value is inherited from, so a row with an extra column cannot pass
+        // as a value that holds a tab.
+        let source = matches!(row[3], "-" | "local" | "default" | "temporary" | "received")
+            || row[3]
+                .strip_prefix("inherited from ")
+                .is_some_and(|from| !from.is_empty());
+        if row[1].chars().any(char::is_control) || row[3].chars().any(char::is_control) || !source {
             return Err(parse_error(subject, "invalid property/source"));
         }
         if result
@@ -1798,6 +1827,38 @@ mod tests {
         assert_eq!(props["zboot:cmdline"].source, "local");
         assert_eq!(props["user:dash"].value, "-");
         assert!(!props.contains_key("user:missing"));
+    }
+
+    #[test]
+    fn property_query_keeps_a_user_value_that_holds_tabs() {
+        // BUGS 2026-12-03: one such value on any pool stopped every writer's
+        // admission. Only the value column can hold a tab.
+        let names = vec!["tank/a".into()];
+        let output = "tank/a\tguid\t456\t-\n\
+                      tank/a\tuser:note\tone\ttwo\t\tlocal\n\
+                      tank/a\tuser:lead\t\tlocal\tinherited from tank\n\
+                      tank/a\tzboot:cmdline\t\t\tlocal\n";
+        let props = dataset_properties_with(&names, |_, _| Ok(output.into())).unwrap();
+        let props = &props["tank/a"];
+        assert_eq!(props["user:note"].value, "one\ttwo\t");
+        assert_eq!(props["user:note"].source, "local");
+        assert_eq!(props["user:lead"].value, "\tlocal");
+        assert_eq!(props["user:lead"].source, "inherited from tank");
+        assert_eq!(props["zboot:cmdline"].value, "\t");
+        let pools = pool_properties_with(&["tank".into()], |_, _| {
+            Ok("tank\tguid\t456\t-\ntank\tuser:note\ta\tb\tlocal\n".into())
+        })
+        .unwrap();
+        assert_eq!(pools["tank"]["user:note"].value, "a\tb");
+        let native = "tank/a\tguid\t456\t-\ntank/a\tcompression\tlz4\textra\tlocal\n";
+        assert!(dataset_properties_with(&names, |_, _| Ok(native.into())).is_err());
+        for source in ["extra", "inherited from ", "inherited", "LOCAL"] {
+            let output = format!("tank/a\tguid\t456\t-\ntank/a\tuser:note\ta\t{source}\n");
+            assert!(
+                dataset_properties_with(&names, |_, _| Ok(output.clone())).is_err(),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub struct Args {
     pub target: Target,
     /// The standalone zboot UKI selected by `--efi FILE`.
     pub efi: PathBuf,
+    /// Where `efi` came from when it is the loader the zboot UKI was booted
+    /// from (`deploy DISK --empty` there, without `--efi`).
+    pub booted: Option<crate::loader::Booted>,
     /// `--tar TAR`; `None` is `--empty`.
     pub factory: Option<PathBuf>,
     /// `--overlay DIR|TAR`, the host overlay; needs `--tar`.
@@ -67,6 +70,14 @@ pub struct Plan {
     /// deploy leaves alone. Shown only; the token does not bind them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_defaults: Vec<String>,
+    /// Without `--efi` in the zboot UKI: the ESP file the loader was booted
+    /// from. Shown; the token binds the loader's copy by path, size and SHA-256.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub booted: Option<crate::loader::Booted>,
+    /// What the erase loses, in host terms. Shown; the erase review binds
+    /// the disk's contents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loses: Vec<String>,
 }
 
 /// What a completed deploy returns: the erase, the review the engine applied
@@ -270,6 +281,8 @@ pub fn plan_with(args: &Args, backend: &mut impl Backend) -> io::Result<Plan> {
         wipe,
         deploy,
         other_defaults,
+        booted: args.booted.clone(),
+        loses: Vec::new(),
     })
 }
 
@@ -332,8 +345,9 @@ pub fn describe(plan: &Plan, token: &str) -> String {
     let review = &plan.deploy;
     let size = device::size;
     let mut text = format!(
-        "Deploy onto disk\n{}{}  Then:   partitions the disk\n",
+        "Deploy onto disk\n{}{}{}  Then:   partitions the disk\n",
         device::describe_disk(&plan.wipe),
+        device::describe_losses(&plan.loses),
         plan.wipe.method.describe()
     );
     if let Some(scope) = &plan.scope {
@@ -423,6 +437,14 @@ pub fn describe(plan: &Plan, token: &str) -> String {
         device::size(review.artifacts.bytes),
         review.artifacts.sha256
     ));
+    if let Some(booted) = &plan.booted {
+        text.push_str(&format!(
+            "          a copy of {} on {} (PARTUUID {}), the loader this menu was booted from\n",
+            zfs_tools::engine::escape_display(&booted.image),
+            zfs_tools::engine::escape_display(&booted.esp),
+            zfs_tools::engine::escape_display(&booted.partition_uuid)
+        ));
+    }
     if let Some(factory) = &review.factory {
         text.push_str(&format!(
             "  Root:   {} ({} entries, kernel {}) {}\n",
@@ -753,6 +775,7 @@ mod tests {
                 disk: "/dev/disk/by-id/nvme-x".into(),
             },
             efi: "/var/lib/zboot/build/artifacts".into(),
+            booted: None,
             factory: Some("/var/lib/zboot/build/factory.tar.zst".into()),
             overlay: vec!["/etc/zboot/overlay".into()],
             portable: false,
@@ -897,6 +920,22 @@ mod tests {
         let error = plan_with(&args(), &mut fake).unwrap_err();
         assert!(error.to_string().contains("disk changed"));
         assert!(fake.effects().is_empty());
+    }
+
+    #[test]
+    fn the_loss_lines_are_shown_and_not_bound() {
+        let mut fake = Fake::new();
+        let plan = plan_with(&args(), &mut fake).unwrap();
+        let mut shown = plan.clone();
+        shown.loses = vec![
+            "ESP /dev/vdb1: this menu was booted from it".into(),
+            "pool e2eb (pool state could not be read)".into(),
+        ];
+        assert_eq!(consent(&shown).unwrap(), consent(&plan).unwrap());
+        assert!(describe(&shown, "TOKEN").contains(
+            "  Loses:  ESP /dev/vdb1: this menu was booted from it\n          \
+                 pool e2eb (pool state could not be read)\n"
+        ));
     }
 
     #[test]

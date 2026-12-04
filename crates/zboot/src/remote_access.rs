@@ -16,15 +16,28 @@ use std::{
 pub const MAX_KEY_FILE_BYTES: usize = 65_536;
 const LOADER_VARIABLE: &str =
     "/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+const IMAGE_VARIABLE: &str =
+    "/sys/firmware/efi/efivars/LoaderImageIdentifier-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// The longest LoaderImageIdentifier read, in UTF-16 units with the terminator.
+const IMAGE_UNITS: usize = 512;
 
 fn refuse(message: impl ToString) -> io::Error {
     io::Error::other(message.to_string())
 }
 
+/// The one key option the menu takes, and the FIDO key types it applies to.
+const NO_TOUCH: &str = "no-touch-required";
+const SECURITY_KEYS: [&str; 2] = [
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeys {
     authorized_keys: Vec<u8>,
     fingerprints: Vec<String>,
+    /// The fingerprints of the FIDO keys listed with `no-touch-required`.
+    no_touch: Vec<String>,
 }
 impl PublicKeys {
     pub fn authorized_keys(&self) -> &[u8] {
@@ -33,13 +46,32 @@ impl PublicKeys {
     pub fn fingerprints(&self) -> &[String] {
         &self.fingerprints
     }
+    pub fn no_touch(&self) -> &[String] {
+        &self.no_touch
+    }
+    /// The fingerprints as shown, each `no-touch-required` key marked.
+    pub fn shown(&self) -> Vec<String> {
+        self.fingerprints
+            .iter()
+            .map(|fingerprint| {
+                if self.no_touch.contains(fingerprint) {
+                    format!("{fingerprint} ({NO_TOUCH})")
+                } else {
+                    fingerprint.clone()
+                }
+            })
+            .collect()
+    }
     pub fn is_empty(&self) -> bool {
         self.fingerprints.is_empty()
     }
 }
 
 /// Plain modern OpenSSH public lines with complete bounded public wire fields.
-/// Options, certificates, unknown algorithms and private fields are refused.
+/// The one option taken is `no-touch-required` alone, before a FIDO key
+/// (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`). Any
+/// other option, certificates, unknown algorithms and private fields are
+/// refused. A key listed again keeps its first line.
 pub fn parse_public_keys(bytes: &[u8]) -> io::Result<PublicKeys> {
     if bytes.len() > MAX_KEY_FILE_BYTES {
         return Err(refuse("authorized_keys exceeds 64 KiB"));
@@ -48,6 +80,7 @@ pub fn parse_public_keys(bytes: &[u8]) -> io::Result<PublicKeys> {
     let mut result = PublicKeys {
         authorized_keys: Vec::new(),
         fingerprints: Vec::new(),
+        no_touch: Vec::new(),
     };
     for line in text.lines() {
         if line.is_empty() || line.chars().any(|c| c.is_control() && c != '\t') {
@@ -56,7 +89,17 @@ pub fn parse_public_keys(bytes: &[u8]) -> io::Result<PublicKeys> {
             ));
         }
         let mut fields = line.split_ascii_whitespace();
-        let kind = fields.next().unwrap_or_default();
+        let mut kind = fields.next().unwrap_or_default();
+        let no_touch = kind == NO_TOUCH;
+        if no_touch {
+            kind = fields.next().unwrap_or_default();
+            if !SECURITY_KEYS.contains(&kind) {
+                return Err(refuse(format!(
+                    "{NO_TOUCH} applies only to a FIDO key ({})",
+                    SECURITY_KEYS.join(" or ")
+                )));
+            }
+        }
         let encoded = fields
             .next()
             .ok_or_else(|| refuse("public key lacks base64 material"))?;
@@ -68,14 +111,26 @@ pub fn parse_public_keys(bytes: &[u8]) -> io::Result<PublicKeys> {
             encode_base64(&Sha256::digest(&decoded)).trim_end_matches('=')
         );
         if !result.fingerprints.contains(&fingerprint) {
+            let option = if no_touch { "no-touch-required " } else { "" };
             result
                 .authorized_keys
-                .extend_from_slice(format!("{kind} {encoded}\n").as_bytes());
+                .extend_from_slice(format!("{option}{kind} {encoded}\n").as_bytes());
+            if no_touch {
+                result.no_touch.push(fingerprint.clone());
+            }
             result.fingerprints.push(fingerprint);
         }
     }
     Ok(result)
 }
+
+/// A FIDO key listed with `no-touch-required` (the wire shape EFI-CONNECT
+/// uses; no authenticator holds it), and its fingerprint.
+#[cfg(test)]
+pub(crate) const NO_TOUCH_FIXTURE: (&str, &str) = (
+    "no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFC3UtOjhYra3DH57bii86jnrmxrsm6FimGdPj3++JbpAAAABHNzaDo=",
+    "SHA256:OimX0TzJZpKEnf/uuI/EiSGuedv8h6y7z3mHBAeySCY",
+);
 
 pub fn keys_from_cmdline(cmdline: &str) -> io::Result<Option<PublicKeys>> {
     let mut lines = String::new();
@@ -268,31 +323,100 @@ fn names_this_boot(bytes: &[u8]) -> bool {
 
 /// The raw LoaderDevicePartUUID variable, attribute bytes included.
 fn loader_variable() -> io::Result<Option<Vec<u8>>> {
+    efi_variable(LOADER_VARIABLE, "LoaderDevicePartUUID", 4 + 2 * 37)
+}
+
+/// An efivarfs variable's bytes, attribute bytes included, one past `limit`
+/// at most so that an overlong value is seen.
+fn efi_variable(path: &str, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(LOADER_VARIABLE)
+        .open(path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
-        return Err(refuse(
-            "LoaderDevicePartUUID is not an efivarfs regular file",
-        ));
+        return Err(refuse(format!("{name} is not an efivarfs regular file")));
     }
     let mut bytes = Vec::new();
-    (&mut file).take(4 + 2 * 37 + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     Ok(Some(bytes))
+}
+
+/// The file systemd-stub recorded as the image the firmware loaded this boot
+/// (LoaderImageIdentifier), as a path relative to its ESP's root. `None`:
+/// no record for this boot. A boot manager that loaded the UKI sets the
+/// variable first, naming itself; the caller checks what the file is.
+pub(crate) fn loader_image() -> io::Result<Option<(String, String)>> {
+    match efi_variable(IMAGE_VARIABLE, "LoaderImageIdentifier", 4 + 2 * IMAGE_UNITS)? {
+        Some(bytes) if names_this_boot(&bytes) => {
+            let shown = image_identifier(&bytes)?;
+            let relative = image_path(&shown)?;
+            Ok(Some((shown, relative)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn image_identifier(bytes: &[u8]) -> io::Result<String> {
+    let value = bytes.get(4..).unwrap_or_default();
+    if value.len() > 2 * IMAGE_UNITS || value.len() < 4 || value.len() % 2 != 0 {
+        return Err(refuse(
+            "LoaderImageIdentifier is not a bounded UTF16 string",
+        ));
+    }
+    let mut units: Vec<u16> = value
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    if units.pop() != Some(0) || units.contains(&0) {
+        return Err(refuse("LoaderImageIdentifier lacks its terminator"));
+    }
+    String::from_utf16(&units).map_err(|_| refuse("LoaderImageIdentifier is not UTF16"))
+}
+
+/// The ESP-relative path of an image identifier such as `\EFI\BOOT\BOOTX64.EFI`.
+/// Firmware that prints each file-path node separately joins them with `/`.
+/// A device node (`HD(...)`), an empty path or a `.`/`..` step is refused.
+fn image_path(identifier: &str) -> io::Result<String> {
+    let names: Vec<&str> = identifier
+        .split(['\\', '/'])
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !identifier.starts_with('\\')
+        || names.is_empty()
+        || names.iter().any(|name| {
+            *name == "."
+                || *name == ".."
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '(' | ')' | ':'))
+        })
+    {
+        return Err(refuse(format!(
+            "LoaderImageIdentifier {} is not a file path on the ESP",
+            zfs_tools::engine::escape_display(identifier)
+        )));
+    }
+    Ok(names.join("/"))
 }
 
 /// The PARTUUID of the ESP systemd-stub loaded this boot from. A non-volatile
 /// variable may be left from an earlier boot and is not used.
 pub(crate) fn loader_partuuid() -> io::Result<Option<String>> {
-    match loader_variable()? {
-        Some(bytes) if names_this_boot(&bytes) => loader_uuid(&bytes).map(Some),
-        Some(bytes) => loader_uuid(&bytes).map(|_| None),
+    this_boot_uuid(loader_variable()?.as_deref())
+}
+
+/// [`loader_partuuid`] of the variable's bytes, when it exists.
+fn this_boot_uuid(bytes: Option<&[u8]>) -> io::Result<Option<String>> {
+    match bytes {
+        Some(bytes) if names_this_boot(bytes) => loader_uuid(bytes).map(Some),
+        Some(bytes) => loader_uuid(bytes).map(|_| None),
         None => Ok(None),
     }
 }
@@ -302,10 +426,16 @@ pub fn loader_esp() -> io::Result<Option<PartitionIdentity>> {
     let Some(bytes) = loader_variable()? else {
         return Ok(None);
     };
-    let uuid = loader_uuid(&bytes)?;
+    esp_by_partuuid(&loader_uuid(&bytes)?).map(Some)
+}
+
+/// The ESP whose PARTUUID is `uuid`, as the firmware recorded it. A USB disk
+/// may enumerate after boot, so a missing one is waited for, ten seconds at
+/// most.
+pub(crate) fn esp_by_partuuid(uuid: &str) -> io::Result<PartitionIdentity> {
     let deadline = Instant::now() + Duration::from_secs(10);
     resolve_loader_esp(
-        Some(&uuid),
+        uuid,
         || device::observe_landscape().map_err(refuse),
         |path| device::observe_partition(path).map_err(refuse),
         || {
@@ -320,12 +450,11 @@ pub fn loader_esp() -> io::Result<Option<PartitionIdentity>> {
 }
 
 fn resolve_loader_esp(
-    uuid: Option<&str>,
+    uuid: &str,
     mut observe: impl FnMut() -> io::Result<device::Landscape>,
     mut inspect: impl FnMut(&str) -> io::Result<PartitionIdentity>,
     mut retry_missing: impl FnMut() -> bool,
-) -> io::Result<Option<PartitionIdentity>> {
-    let Some(uuid) = uuid else { return Ok(None) };
+) -> io::Result<PartitionIdentity> {
     // Resolve native PARTUUID facts, not aliases. A valid firmware UUID can
     // precede USB block enumeration; only absence permits the bounded wait.
     let path = loop {
@@ -366,7 +495,7 @@ fn resolve_loader_esp(
         return Err(refuse("loader ESP PARTUUID changed during resolution"));
     }
     crate::esp::validate_target(&target)?;
-    Ok(Some(target))
+    Ok(target)
 }
 
 /// Where this boot's loader came from.
@@ -740,14 +869,81 @@ mod tests {
             assert!(parse_public_keys(wire_line(kind, &fields).as_bytes()).is_err());
         }
         let key = [7; 32];
-        parse_public_keys(wire_line("sk-ssh-ed25519@openssh.com", &[&key, b"ssh:test"]).as_bytes())
-            .unwrap();
+        let sk = parse_public_keys(
+            wire_line("sk-ssh-ed25519@openssh.com", &[&key, b"ssh:test"]).as_bytes(),
+        )
+        .unwrap();
+        assert!(sk.no_touch().is_empty());
         assert!(parse_public_keys(wire_line("ssh-rsa", &[&[0, 1], &modulus]).as_bytes()).is_err());
         assert!(parse_public_keys(wire_line("ssh-dss", &[&key]).as_bytes()).is_err());
         assert!(
             parse_public_keys(wire_line("ssh-ed25519-cert-v01@openssh.com", &[&key]).as_bytes())
                 .is_err()
         );
+    }
+    #[test]
+    fn only_a_fido_key_may_carry_no_touch_required_and_nothing_else() {
+        let mut point = vec![1; 65];
+        point[0] = 4;
+        let ed = wire_line("sk-ssh-ed25519@openssh.com", &[&[7; 32], b"ssh:test"]);
+        let ecdsa = wire_line(
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            &[b"nistp256", &point, b"ssh:"],
+        );
+        for line in [&ed, &ecdsa] {
+            let plain = parse_public_keys(line.as_bytes()).unwrap();
+            let listed = format!("no-touch-required {} laptop yubikey\n", line.trim_end());
+            let keys = parse_public_keys(listed.as_bytes()).unwrap();
+            // The option reaches the menu's authorized_keys; the comment does not.
+            assert_eq!(
+                keys.authorized_keys(),
+                format!("no-touch-required {line}").as_bytes()
+            );
+            assert_eq!(keys.fingerprints(), plain.fingerprints());
+            assert_eq!(keys.no_touch(), plain.fingerprints());
+            assert_eq!(
+                keys.shown(),
+                vec![format!("{} (no-touch-required)", plain.fingerprints()[0])]
+            );
+            // Rereading the menu's own lines (file and command line merged) keeps it.
+            assert_eq!(parse_public_keys(keys.authorized_keys()).unwrap(), keys);
+            // A key listed again keeps its first line.
+            let again = parse_public_keys(format!("{listed}{line}").as_bytes()).unwrap();
+            assert_eq!(again, keys);
+            let first_plain = parse_public_keys(format!("{line}{listed}").as_bytes()).unwrap();
+            assert_eq!(first_plain, plain);
+        }
+        let ed_key = ed.trim_end();
+        for bad in [
+            format!("no-touch-required {}", key()),
+            format!(
+                "no-touch-required {}",
+                wire_line("ecdsa-sha2-nistp256", &[b"nistp256", &point]).trim_end()
+            ),
+            format!("no-touch-required,verify-required {ed_key}"),
+            format!("verify-required {ed_key}"),
+            format!("no-touch-required no-touch-required {ed_key}"),
+            format!("NO-TOUCH-REQUIRED {ed_key}"),
+            format!("command=\"true\" {ed_key}"),
+            format!("cert-authority {ed_key}"),
+            "no-touch-required".into(),
+            "no-touch-required sk-ssh-ed25519@openssh.com".into(),
+        ] {
+            assert!(
+                parse_public_keys(format!("{bad}\n").as_bytes()).is_err(),
+                "{bad:?}"
+            );
+        }
+        // The fixture's fingerprint is ssh-keygen's.
+        let (line, fingerprint) = NO_TOUCH_FIXTURE;
+        let fixture = parse_public_keys(format!("{line}\n").as_bytes()).unwrap();
+        assert_eq!(fixture.no_touch(), [fingerprint]);
+        // The command line takes plain keys only.
+        let command = format!(
+            "zboot.ssh_key=no-touch-required:{}",
+            ed_key.replace(' ', ":")
+        );
+        assert!(keys_from_cmdline(&command).is_err());
     }
     #[test]
     fn the_key_file_is_deleted_and_synced_before_network_or_ssh_start() {
@@ -891,7 +1087,7 @@ mod tests {
         let mut waits = 0;
         let expected = loader_target();
         let result = resolve_loader_esp(
-            Some("12345678-1234-1234-1234-123456789abc"),
+            "12345678-1234-1234-1234-123456789abc",
             || {
                 observations += 1;
                 Ok(if observations == 1 {
@@ -910,13 +1106,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(result, Some(expected));
+        assert_eq!(result, expected);
         assert_eq!((observations, waits), (2, 1));
     }
     #[test]
     fn loader_esp_ambiguity_refuses_without_retry_or_target_admission() {
         let result = resolve_loader_esp(
-            Some("12345678-1234-1234-1234-123456789abc"),
+            "12345678-1234-1234-1234-123456789abc",
             || {
                 Ok(loader_landscape(&[
                     ("/dev/sda1", "8:1"),
@@ -933,7 +1129,7 @@ mod tests {
         let mut observations = 0;
         let mut waits = 0;
         let result = resolve_loader_esp(
-            Some("12345678-1234-1234-1234-123456789abc"),
+            "12345678-1234-1234-1234-123456789abc",
             || {
                 observations += 1;
                 Ok(loader_landscape(&[]))
@@ -958,17 +1154,21 @@ mod tests {
         assert_eq!((observations, waits), (3, 3));
     }
     #[test]
-    fn absent_loader_variable_is_ordinary_without_inventory_or_wait() {
-        assert_eq!(
-            resolve_loader_esp(
-                None,
-                || panic!("absent firmware variable must not probe storage"),
-                |_| panic!("absent firmware variable must not inspect a target"),
-                || panic!("absent firmware variable must not wait")
-            )
-            .unwrap(),
-            None
-        );
+    fn only_this_boots_loader_partuuid_names_an_esp() {
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let mut bytes = vec![6, 0, 0, 0];
+        for unit in uuid.encode_utf16().chain([0]) {
+            bytes.extend(unit.to_le_bytes());
+        }
+        // Set by this boot (volatile): its ESP.
+        assert_eq!(this_boot_uuid(Some(&bytes)).unwrap().as_deref(), Some(uuid));
+        // Left from an earlier boot (non-volatile): none, so nothing is
+        // resolved; a malformed one is still an error.
+        bytes[0] = 7;
+        assert_eq!(this_boot_uuid(Some(&bytes)).unwrap(), None);
+        assert!(this_boot_uuid(Some(&bytes[..bytes.len() - 2])).is_err());
+        // Absent: none.
+        assert_eq!(this_boot_uuid(None).unwrap(), None);
     }
     #[test]
     fn loader_variable_requires_exact_bounded_utf16_partition_uuid() {
@@ -985,6 +1185,46 @@ mod tests {
         bytes.push(0);
         assert!(loader_uuid(&bytes).is_err());
         assert!(loader_uuid(&bytes[..bytes.len() - 3]).is_err());
+    }
+    #[test]
+    fn the_image_identifier_is_a_bounded_esp_file_path() {
+        fn variable(text: &str) -> Vec<u8> {
+            let mut bytes = vec![6, 0, 0, 0];
+            for unit in text.encode_utf16().chain([0]) {
+                bytes.extend(unit.to_le_bytes());
+            }
+            bytes
+        }
+        let shown = image_identifier(&variable("\\EFI\\BOOT\\BOOTX64.EFI")).unwrap();
+        assert_eq!(shown, "\\EFI\\BOOT\\BOOTX64.EFI");
+        assert_eq!(image_path(&shown).unwrap(), "EFI/BOOT/BOOTX64.EFI");
+        // One text per file-path node, joined by `/`.
+        assert_eq!(
+            image_path("\\EFI/\\zboot/\\zboot.efi").unwrap(),
+            "EFI/zboot/zboot.efi"
+        );
+        for refused in [
+            "",
+            "\\",
+            "EFI\\BOOT\\BOOTX64.EFI",
+            "HD(1,GPT,12345678-1234-1234-1234-123456789abc)/\\EFI\\BOOT\\BOOTX64.EFI",
+            "\\EFI\\..\\x.efi",
+            "\\EFI\\.\\x.efi",
+            "\\EFI\\x\n.efi",
+        ] {
+            assert!(image_path(refused).is_err(), "{refused:?}");
+        }
+        let mut unterminated = variable("\\x.efi");
+        unterminated.truncate(unterminated.len() - 2);
+        assert!(image_identifier(&unterminated).is_err());
+        let mut inner = variable("\\x.efi");
+        inner[6] = 0;
+        inner[7] = 0;
+        assert!(image_identifier(&inner).is_err());
+        assert!(image_identifier(&variable(&"x".repeat(IMAGE_UNITS))).is_err());
+        assert!(image_identifier(&variable(&"x".repeat(IMAGE_UNITS - 1))).is_ok());
+        // A lone surrogate.
+        assert!(image_identifier(&[6, 0, 0, 0, 0, 0xd8, 0, 0]).is_err());
     }
     fn esp_disk(model: Option<&str>, serial: Option<&str>) -> device::Landscape {
         device::parse_landscape(

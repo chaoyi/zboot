@@ -73,6 +73,13 @@ impl Layout {
                 sectors: swap_sectors,
             }),
         };
+        if out.zfs_sectors < 2 * 1024 * unit {
+            return Err(refuse(format!(
+                "disk too small for these partitions: {} MiB leaves {} MiB for ZFS; it needs at least 2048 MiB",
+                disk.bytes / MIB,
+                out.zfs_sectors / unit
+            )));
+        }
         out.validate(disk)?;
         Ok(out)
     }
@@ -297,7 +304,11 @@ mod tests {
         assert!(selected(&disk(512), 32).is_err());
         let mut d = disk(512);
         d.bytes = 2 * 1024 * MIB;
-        assert!(selected(&d, 512).is_err());
+        let small = selected(&d, 512).unwrap_err().to_string();
+        assert!(
+            small.starts_with("disk too small for these partitions: 2048 MiB leaves 1534 MiB"),
+            "{small}"
+        );
     }
     #[test]
     fn external_esp_does_not_reserve_phantom_esp_capacity() {

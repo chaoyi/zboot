@@ -133,7 +133,7 @@ controller logs in (its lease ends, say), `connect` gives only a password.
 | Situation | What to do |
 |---|---|
 | The host still runs | `zboot reboot --menu --key FILE` writes the keys in FILE to `zboot/authorized_keys` on the ESP the next boot loads and reboots ([CLI](CLI.md#menu-and-remote-access) says which ESP, and when to add `--esp PART`). The menu then waits ten minutes instead of counting down, and starts wired DHCP and SSH for those keys only, never a password. It deletes the file before anything starts, so this happens once (`connect` can retry a failed start in the same menu run, above); if the file cannot be deleted, SSH does not start. |
-| A stick | Write plain OpenSSH public keys (no key options) to `zboot/authorized_keys` on the stick's ESP. The next boot from it behaves as above. |
+| A stick | Write OpenSSH public keys (no key options but `no-touch-required`, below) to `zboot/authorized_keys` on the stick's ESP. The next boot from it behaves as above. |
 | Network boot | Have the loader (iPXE, say) pass `zboot.ssh_key=TYPE:BASE64` (repeatable). Its arguments replace the UKI's embedded command line, so repeat that line too: `zboot.recovery=1` and the consoles ([BUILD](BUILD.md)). Firmware HTTP boot passes no arguments, and under Secure Boot the stub ignores them; use `connect` then. |
 | Someone at the console | With SSH inactive they type `connect`, which prints the address, the host key fingerprint and a one-time password. Check the fingerprint before you accept the key. The password is valid until its first login or the end of that session. |
 
@@ -167,10 +167,14 @@ rules as menu lines. The menu allows one session per connection and stops
 SSH for good once the last one closes, so `ssh HOST COMMAND` runs exactly one
 command: keep an interactive shell open for the whole visit.
 
-The menu takes plain public keys only. A FIDO key created with
-`no-touch-required` needs that option in `authorized_keys`, so it cannot get
-into the menu; use a key that asks for a touch, or `connect`. A rescue
-overlay's own `authorized_keys` can carry the option.
+The menu takes plain public keys, with one option: a FIDO key created with
+`no-touch-required` (`ssh-keygen -t ed25519-sk -O no-touch-required`) may
+carry it, as `no-touch-required sk-ssh-ed25519@openssh.com AAAA...`, and
+logs in without a touch. The option applies only to
+`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` keys;
+any other option, or this one on another key, refuses the whole request and
+SSH does not start. The console lists such a key's fingerprint followed by
+`(no-touch-required)`. `zboot.ssh_key=` takes plain keys only.
 
 ## Rescue sticks
 
@@ -318,6 +322,11 @@ shell or over SSH:
 zboot restore bpool/ROOT/be1@SNAP /dev/disk/by-id/nvme-A --keep rpool/home
 ```
 
+Leave out the disk (`zboot restore bpool/ROOT/be1@SNAP --keep rpool/home`)
+to choose A from a numbered list of the disks, which shows what each holds
+and why restore cannot take one ([CLI](CLI.md#choosing-the-disk)); the plan
+and the typed serial follow as before.
+
 Each `--keep` names a dataset of A to keep, with its descendants; without one
 nothing is kept. The new pool keeps A's pool name, else `rpool`; `--pool NAME`
 sets it.
@@ -364,9 +373,10 @@ Restore refuses without changing anything, and explains why, if:
 - the running hostid belongs to another host, or any disk has a
   hibernation image.
 
-For a source without a loader, use `deploy A --empty --efi FILE`, import the
-new pool (`zpool import`, or `rescan` in the menu), then `sync`, `primary` and
-`default`.
+For a source without a loader, use `deploy A --empty` (in the menu it
+installs the loader the menu was booted from; elsewhere add `--efi FILE`),
+import the new pool (`zpool import`, or `rescan` in the menu), then `sync`,
+`primary` and `default`.
 
 - **Encryption.** Kept trees move as raw streams; no key is loaded, and
   restore never asks for one. A raw or hex key of a kept encryption root must

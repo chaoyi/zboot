@@ -1471,7 +1471,7 @@ fn session_banner(
     )];
     lines.extend(super::host_words::line(fingerprint));
     if let Some(keys) = keys {
-        lines.push(format!("Key-only SSH: {}", keys.fingerprints().join(", ")));
+        lines.push(format!("Key-only SSH: {}", keys.shown().join(", ")));
     }
     lines
 }
@@ -1801,6 +1801,18 @@ mod tests {
                 ),
                 "Host key words: 1 unfair 2 vault 3 step 4 vault 5 word 6 possible".to_owned(),
             ]
+        );
+        let (line, fido) = crate::remote_access::NO_TOUCH_FIXTURE;
+        let keys = crate::remote_access::parse_public_keys(format!("{line}\n").as_bytes()).unwrap();
+        let lines = session_banner(
+            Ipv4Addr::new(192, 168, 25, 11),
+            "enp0s2",
+            fingerprint,
+            Some(&keys),
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("Key-only SSH: {fido} (no-touch-required)")
         );
     }
 

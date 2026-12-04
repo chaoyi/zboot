@@ -49,9 +49,19 @@ Observations are evidence, not permission. A `WriterSession` admits exact
 targets afresh under the writer lock, and before each effect the ZFS
 observations and the caller's guard run again. Capture and deletion act on
 exact members, never descendants, and report partial and uncertain outcomes
-([library guide](../crates/zfs-tools/README.md)). The read-only inventory of a
-dataset tree takes no lock; it reports absence only from successful queries
-and refuses a tree or pool that changed between its queries.
+([library guide](../crates/zfs-tools/README.md)). Capture refuses a dataset
+whose `readonly` property is on, because a fenced pair copy is read-only and
+follows its working copy. A caller that declares a member read-only by
+design, as `dataset` does a vault's tools, may name it for a capture: it is
+admitted only unpaired on a writable pool, with no pair record of its own or
+naming it or a dataset above it, and no unreadable record, so a fenced copy
+is refused by its record rather than its readonly bit. A copy whose own
+record is gone while its working copy's pool is not imported reads as
+unpaired, as it does to `zboot`; the declaration names only the caller's own
+trees. Such a scope does not delete. The read-only
+inventory of a dataset tree takes no lock; it reports absence only from
+successful queries and refuses a tree or pool that changed between its
+queries.
 
 ## What the design rests on
 
@@ -147,6 +157,24 @@ and refuses a tree or pool that changed between its queries.
 - **A token that no longer matches is refused**, with no new token. *Why:* a
   caller that retries with whatever token the output contains would otherwise
   confirm a plan nobody reviewed.
+- **A disk may be chosen from a list, only by a person.** `wipe`, a
+  whole-disk `deploy` and `restore SOURCE` without DISK list the disks when
+  stdin and stdout are a terminal and neither `--json` nor `--confirm` is
+  given; elsewhere DISK stays required ([CLI](CLI.md#choosing-the-disk)).
+  Each disk is checked by the verb's own planner, so a disk it would refuse
+  shows that reason and has no number. *Why the serial is still typed:* the
+  number only picks a line of a list that may be stale by the time it is
+  read; the plan observes the chosen disk afresh and the typed serial
+  confirms that disk, as when DISK is given. *Why never for a script:* a
+  script must say which disk it erases, and a list it cannot read would be
+  a prompt it never answers.
+- **An erase states its loss in host terms.** The plans of `wipe` and
+  `deploy DISK` add, under `Loses:`, the pools on the disk (with datasets
+  and boot environments when imported), its ESPs and filesystems, and the
+  pairs with a side there. *Why shown and not bound:* the erase review
+  already binds the partitions; these lines are read from the pools at plan
+  time, and an imported pool's datasets may change without changing what
+  the erase destroys.
 - **Exit status 4** applies from the first durable effect on, an operation
   record included; verbs that keep no record (`wipe`, `deploy`, `esp`) count
   their first write. *Why:* a script can tell "nothing happened" (1, 3) from
@@ -194,6 +222,22 @@ takes it first and plans once under it. A zsnap writer takes it at entry,
 except a `prune` that asks, which takes it after the answer and plans again
 under it, refusing if what it would delete has changed. A preview or a
 prompt never holds it, so a zsnap timer never waits on a prompt.
+
+Only root writes. The lock is `root:root` 0600: the boot rule
+(`tmpfiles.d/zfs-tools.conf`) and the RAM Menu create it so, and every root
+writer repairs the mode of the same inode, whatever the umask or an earlier
+version left; replacing the inode would split the lock. A writer that is not
+root is refused at once, before it opens the lock: *ZFS writers run as root,
+and this process is not root*. *Why:* any account that can open the lock can
+hold it and stall every writer, as the earlier 0644 lock allowed. Joining it
+read-only served `zfs allow` delegated writers, and no caller is one.
+
+Earlier versions made the lock 0644. A descriptor opened while it was 0644
+keeps working until it is closed or the host reboots. A root writer built
+on the earlier library resets the lock to 0644 on every acquire: zboot and
+zsnap 0.4.6, Fleet's engine pinned at zfs-tools `51d95d50`, and `dataset`
+before this change. The fix holds only once all of them carry it, followed
+by a reboot.
 
 ## Caller-owned effects
 
@@ -900,6 +944,16 @@ on the ESP, `zboot.ssh_key=` or `connect` turn it on
   it.
 - **The password** (12 characters, 60 random bits) exists for someone at the
   console; SSH that started by itself never offers it.
+- **One key option.** A key line is a plain public key, or a FIDO key
+  (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`)
+  preceded by exactly `no-touch-required`, which reaches the menu's
+  `authorized_keys`; the menu's sshd sets no `PubkeyAuthOptions`, so OpenSSH
+  honours it per key. Anything else refuses the request. *Why only this
+  one:* a request grants root for one menu run. Other options widen what a
+  key admits (`cert-authority`) or shape the session in ways the menu
+  neither shows nor tests (`command=`, `from=`, `environment=`), while
+  `no-touch-required` changes only how the listed key proves itself, and a
+  FIDO key made without a touch requirement cannot log in without it.
 - **Host key words.** The host key is made in RAM at each boot; the console
   prints its `SHA256:` fingerprint and six words, the digest's first 66 bits
   as 11-bit indexes into the published BIP-39 English list (pinned by
@@ -985,6 +1039,19 @@ passes the hostid at every kexec. `deploy` sets only the new pool's `bootfs`;
   unpublished BE back to `@factory`; hooks are never replayed.
 - `--image` creates its file exclusively and holds it throughout; on failure
   it removes the file only after proving its loop device detached.
+- **The loader in the UKI.** The UKI ships no `zboot.efi`, so there
+  `deploy DISK --empty` without `--efi` installs the loader the menu was
+  booted from: the file systemd-stub recorded (`LoaderImageIdentifier`, set
+  only by this boot) on the ESP it recorded (`LoaderDevicePartUUID`). It is
+  checked as `--efi` is and copied into RAM under its SHA-256 before
+  anything is planned; the token binds that copy as it binds any `--efi`.
+  A boot that recorded no file or ESP (a network boot) is refused, naming
+  `--efi FILE`; so is a boot manager's own file, which it records in place
+  of the UKI's. *Why reuse it:* whoever could write that ESP already chose
+  what runs here (as for [remote access](#remote-access)), and it is the
+  loader that just started this machine. *Why a RAM copy:* the preview and
+  the confirmation are separate runs, and DISK may hold that ESP; the
+  content-named copy is the same file for both exactly when the bytes are.
 
 ### deploy --portable
 
@@ -1273,7 +1340,13 @@ no open operation; no persistent writer epoch enforces this across builds.
   refreshed nor reported.
 - **User property values in tab-separated output.** OpenZFS validates user
   property names, not values, and `zfs get -H` cannot delimit a value that
-  holds a tab and a newline. The library's inventory keeps user properties
+  holds a tab and a newline. A user property's value with tabs alone is read
+  whole: no other column can hold one, so the library takes everything
+  between a row's second tab and its last, and the source after it must be
+  one of OpenZFS's forms. A native property's value with a tab is still
+  refused as an extra column, so a `mountpoint` holding one (OpenZFS checks
+  only its leading `/` and component lengths) stops every writer's
+  admission. The library's inventory keeps user properties
   out of its identity listing, so they cannot forge a member, an identity or
   an absence; with properties requested, such a value can forge a row for a
   property its dataset lacks (a copy of one it has is refused as a

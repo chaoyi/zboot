@@ -72,26 +72,25 @@ fn machine_request_mismatch_refuses_before_native_execution() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    // On a fresh unprivileged host the writer-lock refusal can close stdin
-    // before the parent writes. Reap the child and still check that exact
-    // refusal below; other input errors must not become a passing test.
+    // A writer that is not root is refused at once, before it reads the
+    // request or opens the writer lock; root reaches the request check.
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    let refusal = if root {
+        "request dataset/change differs from command"
+    } else {
+        "ZFS writers run as root, and this process is not root"
+    };
+    // That refusal can close stdin before the parent writes. Reap the child
+    // and still check that exact refusal below; other input errors must not
+    // become a passing test.
     if let Err(error) = written {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(
-            stderr.contains("root must initialize the readable writer lock"),
+            stderr.contains(refusal),
             "request pipe closed for an unexpected reason: {stderr}"
         );
     }
-    // A writer that is not root must join the precreated writer lock; on a
-    // host without it the command refuses on the lock instead, still before
-    // any native execution.
-    use std::os::unix::fs::MetadataExt;
-    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
-    let refusal = if root || std::path::Path::new("/run/zfs-tools/writer.lock").exists() {
-        "request dataset/change differs from command"
-    } else {
-        "root must initialize the readable writer lock"
-    };
     assert!(stderr.contains(refusal), "{stderr}");
     assert!(!stderr.contains("zfs query"), "{stderr}");
 }

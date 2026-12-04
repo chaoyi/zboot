@@ -1,6 +1,9 @@
 """Real one-boot ESP keys, authentication, timeout and installed-root handoff.
 Seven QEMU launches: setup; key login; ordinary boot; full no-auth expiry;
 empty request and explicit one-time password; SSH repair and ClientAlive timeout; parent-death custody recovery. No timer is shortened.
+The first request also lists a FIDO key with `no-touch-required`: the menu
+takes it and hands the option to its sshd. QEMU has no authenticator, so no
+login uses that key.
 """
 import base64
 import hashlib
@@ -44,6 +47,18 @@ SESSION_ENDED = 'Automatic SSH session ended. Automatic boot follows the ordinar
 LAST_ENDED = 'Menu SSH: last authenticated session ended; owned cgroup closed.'
 
 
+def ssh_string(value):
+    return len(value).to_bytes(4, 'big') + value
+
+
+# A FIDO public key's wire shape (type, 32-byte key, application); no
+# authenticator holds it.
+FIDO_WIRE = (ssh_string(b'sk-ssh-ed25519@openssh.com')
+             + ssh_string(hashlib.sha256(b'EFI-CONNECT no-touch fixture').digest()) + ssh_string(b'ssh:'))
+FIDO_KEY = 'sk-ssh-ed25519@openssh.com ' + base64.b64encode(FIDO_WIRE).decode()
+FIDO_FINGERPRINT = 'SHA256:' + base64.b64encode(hashlib.sha256(FIDO_WIRE).digest()).decode().rstrip('=')
+
+
 def prepare(run_dir):
     """Disposable credentials stay in this private case; only public bytes share."""
     for name in ('login', 'wrong'):
@@ -51,6 +66,7 @@ def prepare(run_dir):
     public = run_dir / 'public'
     public.mkdir(mode=0o700)
     public.joinpath('authorized_keys').write_bytes(run_dir.joinpath('login.pub').read_bytes())
+    public.joinpath('no-touch').write_text(f'no-touch-required {FIDO_KEY} fido-fixture\n')
     write_askpass(run_dir)
     run_dir.joinpath('connect-inputs.json').write_text(json.dumps({
         'public_key_sha256': hashlib.sha256(public.joinpath('authorized_keys').read_bytes()).hexdigest(),
@@ -113,6 +129,7 @@ mount -t vfat -o ro,nosuid,nodev,noexec "$esp" /run/zt-connect-esp
 test ! -e /run/zt-connect-esp/zboot/authorized_keys
 printf 'REQUEST_ABSENT\n'
 umount /run/zt-connect-esp
+cat /run/zboot-connect/authorized_keys
 cat /run/zboot-connect/sshd_config
 printf 'ZT_SSH_HOLD_READY\n'
 sleep 120'''
@@ -529,6 +546,11 @@ def verdict(ev, check):
           'firmware automatic key request is consumed from the actual USB A disk')
     check.contains(first.step('key-login').out, 'REQUEST_ABSENT', 'authenticated native ESP read sees request gone')
     check.contains(first.step('key-login').out, 'PasswordAuthentication no', 'key-started sshd never offers password')
+    check(re.search(r'(?m)^no-touch-required ' + re.escape(FIDO_KEY) + r'$', first.step('key-login').out) is not None,
+          "the menu's sshd gets the FIDO key with its no-touch-required option, without the comment")
+    check.contains(first.step('ready').out, 'Key-only SSH: ', 'the menu lists the keys it admits')
+    check.contains(first.step('ready').out, f'{FIDO_FINGERPRINT} (no-touch-required)',
+                   'the menu marks the FIDO key that needs no touch')
     check.contains(first.step('console-hold').out, 'Menu held by the console.', 'physical console holds after successful authentication')
     key_records = ''.join(log_records(first.step('key-auth-log')))
     check(re.search(r'auth\.c:auth_log\(\).*Accepted publickey for root from ', key_records) is not None,

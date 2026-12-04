@@ -363,6 +363,16 @@ fn every_shape_has_its_pinned_argv() {
         ),
         (
             vec![exact("tank/vm")],
+            Effect::mount(&vm, false),
+            "zfs mount tank/vm",
+        ),
+        (
+            vec![exact("tank/vm")],
+            Effect::mount(&vm, true),
+            "zfs mount -o ro tank/vm",
+        ),
+        (
+            vec![exact("tank/vm")],
             Effect::unmount(&vm),
             "zfs unmount tank/vm",
         ),
@@ -441,6 +451,16 @@ fn key_input_reaches_only_the_child_standard_input() {
     assert_eq!(
         events.borrow().last().unwrap(),
         "run zfs load-key tank/secure"
+    );
+    let pinned = Effect::load_key_from_input(&target("tank/secure"), key).unwrap();
+    assert_eq!(
+        pinned.argv(),
+        (
+            "zfs",
+            ["load-key", "-L", "prompt", "tank/secure"]
+                .map(String::from)
+                .to_vec()
+        )
     );
     assert_eq!(fake.input.as_deref(), Some(&key[..]));
     let pool = Effect::create_pool(
@@ -1330,6 +1350,7 @@ fn an_operation_record_on_the_pool_refuses_every_shape_there() {
     let vm = target("tank/vm");
     for (targets, effect) in [
         (vec![exact("tank/vm")], Effect::unmount(&vm)),
+        (vec![exact("tank/vm")], Effect::mount(&vm, false)),
         (
             vec![exact("tank/vm")],
             Effect::set_properties(&vm, &[assign("canmount", "off")]).unwrap(),
@@ -1362,6 +1383,7 @@ fn every_dataset_shape_refuses_a_pair_member() {
     for effect in [
         Effect::set_properties(&pa, &[assign("canmount", "on")]).unwrap(),
         Effect::unmount(&pa),
+        Effect::mount(&pa, true),
         Effect::create_filesystem(&pa, "tank/pa/child", &[]).unwrap(),
     ] {
         refused_on(

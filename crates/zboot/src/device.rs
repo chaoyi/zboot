@@ -1261,12 +1261,29 @@ pub fn describe_disk(review: &DiskReview) -> String {
     text
 }
 
-pub fn describe_wipe(review: &DiskReview, token: &str) -> String {
+pub fn describe_wipe(review: &DiskReview, loses: &[String], token: &str) -> String {
     format!(
-        "Erase disk\n{}{}  Token:  {token}\n",
+        "Erase disk\n{}{}{}  Token:  {token}\n",
         describe_disk(review),
+        describe_losses(loses),
         review.method.describe()
     )
+}
+
+/// What an erase loses, in host terms ([`crate::disk_use::losses`]).
+pub fn describe_losses(loses: &[String]) -> String {
+    let mut text = String::new();
+    for (index, line) in loses.iter().enumerate() {
+        let lead = if index == 0 {
+            "  Loses:  "
+        } else {
+            "          "
+        };
+        text.push_str(lead);
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
 }
 
 /// A whole disk `wipe` could erase now, or why it cannot.

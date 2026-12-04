@@ -8,7 +8,9 @@
 //! authorize a native effect and do not acquire coordination themselves.
 
 use crate::engine::{
-    Dataset, DatasetIdentity, Error, Inspection, management::PeerAway, native::PropertyInventory,
+    Dataset, DatasetIdentity, Error, Inspection,
+    management::{PAIR_PROPERTY, PeerAway},
+    native::PropertyInventory,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +35,11 @@ pub struct SnapshotScope {
     /// not imported (the `_allowing_absent_peers` plans only).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     peers_not_seen: Vec<PeerNotSeen>,
+    /// Members the caller declared read-only, each admitted with its ZFS
+    /// `readonly` property on when it is ([`Self::plan_exact_admitting_readonly`]
+    /// only). A scope declaring any only captures.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    admitted_readonly: Vec<String>,
     #[serde(skip)]
     away: PeerAway,
 }
@@ -118,6 +125,39 @@ impl SnapshotScope {
         )
     }
 
+    /// [`Self::plan_exact`] for a caller whose declared tree keeps some
+    /// members read-only by the ZFS `readonly` property, such as a vault's
+    /// tools. A dataset named in `readonly` is admitted with that property
+    /// on, but only as an unpaired dataset: it carries no `zboot:pair`
+    /// record, local or inherited, no other dataset's local record names it
+    /// as a peer, and its pool is imported writable. A fenced pair copy is
+    /// therefore refused by its record, not by its readonly bit, and every
+    /// other read-only member is refused as before. Its revalidation admits
+    /// the same way.
+    pub fn plan_exact_admitting_readonly(
+        inspection: &Inspection,
+        dataset_properties: &PropertyInventory,
+        pool_properties: &PropertyInventory,
+        datasets: &[String],
+        readonly: &[String],
+    ) -> Result<Self, Error> {
+        if readonly.iter().any(|name| !datasets.contains(name)) {
+            return Err(Error::InvalidScope(
+                "a read-only member must be one of the exact capture targets".into(),
+            ));
+        }
+        Self::plan_mode_with(
+            inspection,
+            dataset_properties,
+            pool_properties,
+            datasets,
+            false,
+            true,
+            PeerAway::Refuse,
+            readonly,
+        )
+    }
+
     /// Admit the targets of caller-owned native effects: each root exactly,
     /// or with every descendant when `recursive`. Management and ownership
     /// admission are as for capture, but a read-only dataset is admitted,
@@ -189,12 +229,7 @@ impl SnapshotScope {
         require_writable: bool,
         away: PeerAway,
     ) -> Result<Self, Error> {
-        if !inspection.requested_datasets.is_empty() {
-            return Err(refuse(
-                "capture requires supported complete imported recursive inventory",
-            ));
-        }
-        Self::admit_mode(
+        Self::plan_mode_with(
             inspection,
             dataset_properties,
             pool_properties,
@@ -202,6 +237,35 @@ impl SnapshotScope {
             recursive,
             require_writable,
             away,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_mode_with(
+        inspection: &Inspection,
+        dataset_properties: &PropertyInventory,
+        pool_properties: &PropertyInventory,
+        roots: &[String],
+        recursive: bool,
+        require_writable: bool,
+        away: PeerAway,
+        readonly: &[String],
+    ) -> Result<Self, Error> {
+        if !inspection.requested_datasets.is_empty() {
+            return Err(refuse(
+                "capture requires supported complete imported recursive inventory",
+            ));
+        }
+        Self::admit_mode_with(
+            inspection,
+            dataset_properties,
+            pool_properties,
+            roots,
+            recursive,
+            require_writable,
+            away,
+            readonly,
         )
     }
 
@@ -213,6 +277,29 @@ impl SnapshotScope {
         recursive: bool,
         require_writable: bool,
         away: PeerAway,
+    ) -> Result<Self, Error> {
+        Self::admit_mode_with(
+            inspection,
+            dataset_properties,
+            pool_properties,
+            roots,
+            recursive,
+            require_writable,
+            away,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_mode_with(
+        inspection: &Inspection,
+        dataset_properties: &PropertyInventory,
+        pool_properties: &PropertyInventory,
+        roots: &[String],
+        recursive: bool,
+        require_writable: bool,
+        away: PeerAway,
+        readonly: &[String],
     ) -> Result<Self, Error> {
         if roots.is_empty() {
             return Err(Error::InvalidScope("empty capture scope".into()));
@@ -267,7 +354,9 @@ impl SnapshotScope {
                 };
                 name = parent;
             }
-            if require_writable && dataset.readonly {
+            if require_writable && dataset.readonly && readonly.contains(&dataset.name) {
+                admit_declared_readonly(dataset, dataset_properties, pool_properties)?;
+            } else if require_writable && dataset.readonly {
                 // A plain refusal: a read-only dataset is an ordinary state,
                 // not an inconsistent observation.
                 return Err(Error::Refused(format!(
@@ -332,8 +421,20 @@ impl SnapshotScope {
             roots,
             datasets,
             peers_not_seen: peers_not_seen.into_iter().collect(),
+            admitted_readonly: {
+                let mut names = readonly.to_vec();
+                names.sort();
+                names.dedup();
+                names
+            },
             away,
         })
+    }
+
+    /// Members declared read-only: such a scope only captures
+    /// (`CheckpointScope` refuses its deletes).
+    pub(crate) fn admitted_readonly(&self) -> &[String] {
+        &self.admitted_readonly
     }
 
     pub(crate) fn is_recursive_readonly(&self) -> bool {
@@ -384,7 +485,7 @@ impl SnapshotScope {
         dataset_properties: &PropertyInventory,
         pool_properties: &PropertyInventory,
     ) -> Result<(), Error> {
-        let current = Self::plan_mode(
+        let current = Self::plan_mode_with(
             inspection,
             dataset_properties,
             pool_properties,
@@ -392,6 +493,7 @@ impl SnapshotScope {
             self.recursive,
             self.require_writable,
             self.away,
+            &self.admitted_readonly,
         )?;
         if current != *self {
             return Err(refuse(
@@ -406,6 +508,45 @@ use crate::engine::contains_dataset as contains;
 
 fn refuse(detail: impl Into<String>) -> Error {
     Error::Inconsistent(detail.into())
+}
+
+/// A member its caller declares read-only is admitted with the ZFS
+/// `readonly` property on only as an unpaired dataset on a writable pool:
+/// no `zboot:pair` record of its own, local or inherited, and no other
+/// dataset's local record naming it or a dataset above it as a peer (a pair
+/// or `zboot unpair` stopped between its two records), and no local record
+/// that cannot be read. A fenced copy is read-only because it is a pair's
+/// secondary; its record refuses it here. A copy whose own record is gone
+/// and whose working copy's pool is not imported reads as unpaired, here as
+/// to `zboot`: a caller declares only members of its own trees read-only.
+fn admit_declared_readonly(
+    dataset: &Dataset,
+    dataset_properties: &PropertyInventory,
+    pool_properties: &PropertyInventory,
+) -> Result<(), Error> {
+    let name = &dataset.name;
+    let properties = dataset_properties
+        .get(name)
+        .ok_or_else(|| refuse(format!("missing complete dataset properties: {name}")))?;
+    if properties.contains_key(PAIR_PROPERTY)
+        || !crate::engine::management::peer_references_covering(dataset_properties, name)?
+            .is_empty()
+    {
+        return Err(Error::Refused(format!(
+            "{name} is read-only and part of a pair: snapshots are taken on its working copy"
+        )));
+    }
+    let pool = crate::engine::pool_of(name);
+    if pool_properties
+        .get(pool)
+        .and_then(|properties| properties.get("readonly"))
+        .is_none_or(|property| property.value != "off")
+    {
+        return Err(Error::Refused(format!(
+            "{name} is read-only and its pool {pool} is not imported writable"
+        )));
+    }
+    Ok(())
 }
 
 fn admit_dataset(dataset: &Dataset, observed: &PropertyInventory) -> Result<(), Error> {

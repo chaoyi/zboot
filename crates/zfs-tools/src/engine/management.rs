@@ -473,6 +473,36 @@ pub(crate) fn peer_references(state: &NativeState, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Datasets other than `name` whose local pair record names `name` or a
+/// dataset above it as its peer, whatever name the record gives its own
+/// end (a holder renamed since). A record covers its peer's whole tree, so
+/// a member below a fenced copy is in that copy even after an unpair that
+/// stopped between its two records removed the copy's own record. A local
+/// record that cannot be read might name it: that refuses.
+pub(crate) fn peer_references_covering(
+    dataset_properties: &PropertyInventory,
+    name: &str,
+) -> Result<Vec<String>, Error> {
+    let mut holders = Vec::new();
+    for (holder, properties) in dataset_properties {
+        let Some(property) = properties.get(PAIR_PROPERTY) else {
+            continue;
+        };
+        if holder == name || property.source != "local" {
+            continue;
+        }
+        let record = PairRecord::parse(&property.value).map_err(|error| {
+            Error::Refused(format!(
+                "{holder}'s pair record cannot be read, so whether it names {name} is not known: {error}"
+            ))
+        })?;
+        if contains(&record.peer.name, name) {
+            holders.push(holder.clone());
+        }
+    }
+    Ok(holders)
+}
+
 #[cfg(test)]
 fn admit_working(state: &NativeState, name: &str) -> Result<(), Error> {
     admit_working_parts(

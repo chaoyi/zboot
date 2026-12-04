@@ -298,7 +298,8 @@ inner() {
     # Sources accompany releases, never inflate the boot image or Git tree.
     tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /work/release-source -cf - . | zstd -q -T2 -6 -o /out/corresponding-source.tar.zst
     cp /work/debian-licences/components.json /out/components.json
-    printf 'd /run/zfs-tools 0755 root root -\nf /run/zfs-tools/writer.lock 0644 root root -\n' \
+    # Only root writes: another account that could open the lock could hold it.
+    printf 'd /run/zfs-tools 0755 root root -\nf /run/zfs-tools/writer.lock 0600 root root -\n' \
         > /out/usr/lib/tmpfiles.d/zfs-tools.conf
     chmod 0644 /out/usr/lib/tmpfiles.d/zfs-tools.conf
     install -m 0644 "/boot/vmlinuz-$release" /out/vmlinuz

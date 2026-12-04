@@ -25,6 +25,7 @@ mod tree;
 mod transfer;
 
 mod device;
+mod disk_use;
 mod native_run;
 
 mod loader;

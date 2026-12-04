@@ -3,6 +3,7 @@ pub(crate) mod grammar;
 pub(crate) mod help;
 pub(crate) mod names;
 mod pairs;
+pub(crate) mod pick;
 mod provision;
 mod recovery;
 mod run;

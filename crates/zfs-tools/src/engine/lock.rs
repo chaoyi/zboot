@@ -3,9 +3,11 @@
 //! readback; library calls never take it, so callers cannot nest it. Waiting
 //! for it drains a running zsnap job, which holds the same lock. It coordinates
 //! writers on this host only: it is neither a cross-host fence nor application
-//! quiescence, and raw `zfs`/`zpool` commands bypass it.
+//! quiescence, and raw `zfs`/`zpool` commands bypass it. Only root writes:
+//! the lock is `root:root` 0600, since any account that could open it could
+//! hold off every writer.
 use rustix::{
-    fs::{FlockOperation, flock},
+    fs::{FlockOperation, Uid, flock},
     io::Errno,
 };
 use std::{
@@ -24,26 +26,33 @@ use std::{
 
 /// On tmpfs, so a lock never outlives the boot (or the RAM Menu) that took it.
 pub const PATH: &str = "/run/zfs-tools/writer.lock";
+/// Root's alone: another account that could open it could hold it.
+const MODE: u32 = 0o600;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a command waits for another writer (a zsnap run, a sync) to finish.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(300);
 
 /// The lock for a mutating command of `program`, saying on stderr when it
-/// waits. A caller that is not root may still change pools through `zfs
-/// allow` delegation, so it must join the same lock. Boot initialization
-/// creates the readable inode; an unavailable lock refuses the command. Root
-/// writers also create it when needed and repair its mode independently of umask.
+/// waits. ZFS writers run as root: a caller that is not root is refused at
+/// once, before it opens the lock. Root writers create the lock when needed
+/// and repair its mode independently of umask.
 pub fn for_command(program: &str, purpose: &str) -> Result<WriterLock, LockError> {
+    root_only(rustix::process::geteuid())?;
     let waiting = |holder: &str| {
         eprintln!(
             "{program}: waiting for the ZFS writer lock, held by {}",
             crate::engine::escape_display(holder)
         )
     };
-    if !rustix::process::geteuid().is_root() {
-        return WriterLock::join_at(Path::new(PATH), COMMAND_WAIT, waiting);
-    }
     WriterLock::acquire(&format!("{program} {purpose}"), COMMAND_WAIT, waiting)
+}
+
+fn root_only(euid: Uid) -> Result<(), LockError> {
+    if euid.is_root() {
+        Ok(())
+    } else {
+        Err(LockError::NotRoot)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +62,8 @@ pub enum LockError {
         holder: String,
     },
     Io(String),
+    /// The caller is not root; it took no lock and waited for none.
+    NotRoot,
 }
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,6 +74,7 @@ impl fmt::Display for LockError {
                 crate::engine::escape_display(holder)
             ),
             Self::Io(detail) => write!(f, "writer lock {PATH}: {detail}"),
+            Self::NotRoot => write!(f, "ZFS writers run as root, and this process is not root"),
         }
     }
 }
@@ -84,7 +96,7 @@ impl WriterLock {
         waiting: impl FnOnce(&str),
     ) -> Result<Self, LockError> {
         // Root's first writer may run on a host without the tmpfiles rule yet.
-        // Repair directory traversal as well as the inode's read permissions.
+        // Repair directory traversal as well as the inode's mode.
         let parent = Path::new(PATH).parent().expect("fixed writer lock parent");
         std::fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
@@ -107,14 +119,14 @@ impl WriterLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o644)
+            .mode(MODE)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)
             .map_err(io)?;
         regular(&file)?;
-        // OpenOptions::mode is filtered by umask, including root's common 077.
-        // Keep the same inode so delegated readers and root share one flock.
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+        // An earlier version and boot rule made the lock 0644. Repair the same
+        // inode, never a new one, so every writer still shares one flock.
+        file.set_permissions(std::fs::Permissions::from_mode(MODE))
             .map_err(io)?;
         lock(&mut file, wait, waiting)?;
         // The holder text is advisory; the lock is the flock itself.
@@ -127,26 +139,6 @@ impl WriterLock {
             purpose.replace('\n', " ")
         )
         .map_err(io)?;
-        Ok(Self { _file: file })
-    }
-
-    /// Join an existing readable lock without creating or writing it. Failure
-    /// to open it is a refusal, never permission to proceed without coordination.
-    pub fn join_at(
-        path: &Path,
-        wait: Duration,
-        waiting: impl FnOnce(&str),
-    ) -> Result<Self, LockError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(path)
-            .map_err(|e| LockError::Io(format!(
-                "cannot join {}: {e}; root must initialize the readable writer lock before delegated writers run",
-                path.display()
-            )))?;
-        regular(&file)?;
-        lock(&mut file, wait, waiting)?;
         Ok(Self { _file: file })
     }
 
@@ -283,48 +275,53 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_that_is_not_root_joins_an_existing_lock_without_creating_one() {
-        let path = dir().join("writer.lock");
-        let absent = WriterLock::join_at(&path, Duration::ZERO, |_| {}).unwrap_err();
-        assert!(matches!(absent, LockError::Io(_)));
-        assert!(!path.exists());
-        let held = WriterLock::acquire_at(&path, "zboot sync", Duration::ZERO, |_| {}).unwrap();
-        // Read-only, as a delegated user opens root's 0644 file.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let error = WriterLock::join_at(&path, Duration::from_millis(300), |_| {}).unwrap_err();
-        let holder = format!("pid {} zboot sync", std::process::id());
-        assert_eq!(error, LockError::Busy { holder });
-        drop(held);
-        let joined = WriterLock::join_at(&path, RELEASED, |_| {}).unwrap();
-        // While joined, a root writer waits for it.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let error = WriterLock::acquire_at(&path, "zsnap run", Duration::ZERO, |_| {}).unwrap_err();
-        assert!(matches!(error, LockError::Busy { .. }), "{error:?}");
-        drop(joined);
+    fn a_writer_that_is_not_root_is_refused_at_once() {
+        // Decided by the effective user alone, before the lock is opened.
+        assert_eq!(root_only(Uid::from_raw(1000)), Err(LockError::NotRoot));
+        assert_eq!(
+            LockError::NotRoot.to_string(),
+            "ZFS writers run as root, and this process is not root"
+        );
+        assert_eq!(root_only(Uid::ROOT), Ok(()));
     }
 
     #[test]
-    fn root_creation_repairs_restrictive_mode_without_replacing_the_inode() {
+    fn root_repairs_an_open_mode_without_replacing_the_inode() {
         use std::os::unix::fs::MetadataExt;
-        let path = dir().join("writer.lock");
+        let dir = dir();
+        let path = dir.join("writer.lock");
         std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
-        let _held = WriterLock::acquire_at(&path, "root", Duration::ZERO, |_| {}).unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
-        assert_eq!(metadata.ino(), inode);
-        assert_eq!(metadata.mode() & 0o777, 0o644);
+        // 0644 as an earlier version or boot rule left it, between writers too.
+        for open in [0o644, 0o666, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(open)).unwrap();
+            let held = WriterLock::acquire_at(&path, "root", RELEASED, |_| {}).unwrap();
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.ino(), inode);
+            assert_eq!(metadata.mode() & 0o7777, 0o600, "from {open:o}");
+            drop(held);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn neither_writer_follows_a_symlink_lock() {
+    fn a_new_lock_is_root_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = dir();
+        let path = dir.join("writer.lock");
+        let _held = WriterLock::acquire_at(&path, "root", Duration::ZERO, |_| {}).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_writer_does_not_follow_a_symlink_lock() {
         let dir = dir();
         let target = dir.join("target");
         std::fs::write(&target, "untouched").unwrap();
         let path = dir.join("writer.lock");
         std::os::unix::fs::symlink(&target, &path).unwrap();
         assert!(WriterLock::acquire_at(&path, "root", Duration::ZERO, |_| {}).is_err());
-        assert!(WriterLock::join_at(&path, Duration::ZERO, |_| {}).is_err());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
     }
 
@@ -445,28 +442,6 @@ mod tests {
         // The assertion above still requires custody while Command owns the
         // descriptor.
         let next = WriterLock::acquire_at(&path, "second", RELEASED, |_| {}).unwrap();
-        drop(next);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_delegated_readonly_join_can_hold_the_barrier_through_a_child() {
-        let dir = dir();
-        let path = dir.join("writer.lock");
-        drop(WriterLock::acquire_at(&path, "initialize", Duration::ZERO, |_| {}).unwrap());
-        let joined = WriterLock::join_at(&path, RELEASED, |_| {}).unwrap();
-        let mut child = lock_child(Some(&joined), &dir.join("ready"));
-        drop(joined);
-        assert!(matches!(
-            WriterLock::join_at(&path, Duration::ZERO, |_| {}),
-            Err(LockError::Busy { .. })
-        ));
-        assert!(matches!(
-            WriterLock::acquire_at(&path, "root writer", Duration::ZERO, |_| {}),
-            Err(LockError::Busy { .. })
-        ));
-        child.stop();
-        let next = WriterLock::join_at(&path, RELEASED, |_| {}).unwrap();
         drop(next);
         std::fs::remove_dir_all(dir).unwrap();
     }

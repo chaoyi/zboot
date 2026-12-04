@@ -31,7 +31,7 @@ boot_esp() {
     [ -b "$boot_partition" ] || fail 'A ESP identity is absent or ambiguous'
 }
 
-request() { # NAME key|empty
+request() { # NAME key|key-fido|empty
     request_name=$1 kind=$2
     boot_esp
     mkdir -p "$ESP"
@@ -40,6 +40,11 @@ request() { # NAME key|empty
         public_share
         must "$request_name" sh -e -c 'mkdir -p "$1/zboot"; cp "$2" "$1/zboot/authorized_keys"; sync "$1/zboot/authorized_keys"; sync "$1/zboot"' \
             request "$ESP" /run/zt-connect-public/authorized_keys
+    elif [ "$kind" = key-fido ]; then
+        # The login key, then a FIDO key listed with no-touch-required.
+        public_share
+        must "$request_name" sh -e -c 'mkdir -p "$1/zboot"; cat "$2" "$3" > "$1/zboot/authorized_keys"; sync "$1/zboot/authorized_keys"; sync "$1/zboot"' \
+            request "$ESP" /run/zt-connect-public/authorized_keys /run/zt-connect-public/no-touch
     else
         must "$request_name" sh -e -c 'mkdir -p "$1/zboot"; : > "$1/zboot/authorized_keys"; sync "$1/zboot/authorized_keys"; sync "$1/zboot"' request "$ESP"
     fi
@@ -105,7 +110,7 @@ UNIT
     must installed-keypairs sh -e -c 'find "$1/boot" -maxdepth 1 -type f -name "vmlinuz-*" -print; find "$1/boot" -maxdepth 1 -type f -name "initrd.img-*" -print' pairs "$M"
     must root-unmount umount "$M"
     next_stage 3
-    request request-key key
+    request request-key key-fido
     boot_esp
     # The setup guest has no udev database, so lsblk shows no PARTUUID here.
     must setup-esp-partuuid blkid -p -o value -s PART_ENTRY_UUID "$boot_partition"

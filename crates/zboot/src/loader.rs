@@ -266,9 +266,204 @@ pub(crate) fn shipped(root: &File) -> io::Result<(File, FileIdentity)> {
     Ok((file, efi.identity()?))
 }
 
+/// Where a booted loader's RAM copy lives, named by its SHA-256.
+const BOOTED_COPIES: &str = "/run/zboot/loader";
+
+/// The loader the zboot UKI was booted from, and the copy of it in RAM that
+/// `deploy DISK --empty` installs when given no `--efi`. The copy is named by
+/// its SHA-256, so a preview and its confirmation name the same file exactly
+/// when they found the same bytes, and the token binds it as any `--efi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Booted {
+    /// The ESP the firmware loaded it from (LoaderDevicePartUUID, set by this
+    /// boot).
+    pub esp: String,
+    pub partition_uuid: String,
+    /// The file on that ESP, as systemd-stub recorded it (LoaderImageIdentifier).
+    pub image: String,
+    /// The RAM copy, checked as `--efi` is.
+    pub copy: EfiFile,
+}
+
+/// Find the loader this UKI was booted from, check it is a zboot UKI, and copy
+/// it into RAM. The copy is made before any plan, so a deploy that erases the
+/// loader's own ESP still installs it. Refused, naming `--efi FILE`, when the
+/// boot recorded no ESP or file (a network boot, or a boot manager that
+/// loaded the UKI and named itself) or the file is not a zboot UKI.
+pub(crate) fn booted() -> io::Result<Booted> {
+    let ((image, relative), uuid) = this_boot_loader(
+        crate::remote_access::loader_image()?,
+        crate::remote_access::loader_partuuid()?,
+    )?;
+    let target = crate::remote_access::esp_by_partuuid(&uuid)?;
+    let esp = target.partition.path.clone();
+    let partition_uuid = target.partition.partition_uuid.clone().unwrap_or_default();
+    let shown = zfs_tools::engine::escape_display;
+    let give = |reason: String| refuse(format!("{reason}; give --efi FILE"));
+    let copy = crate::esp::mounted(&target, false, |root| {
+        copy_booted(root, &relative, Path::new(BOOTED_COPIES))
+    })
+    .map_err(|error| {
+        give(format!(
+            "the loader this boot came from, {} on ESP {}, cannot be installed: {}",
+            shown(&image),
+            shown(&esp),
+            shown(&error.to_string())
+        ))
+    })?;
+    Ok(Booted {
+        esp,
+        partition_uuid,
+        image,
+        copy,
+    })
+}
+
+/// The file and the ESP's PARTUUID systemd-stub recorded for this boot
+/// ([`crate::remote_access::loader_image`] and
+/// [`crate::remote_access::loader_partuuid`], both this boot's own: a
+/// LoaderDevicePartUUID left from an earlier boot may name another ESP).
+/// Refused, naming `--efi FILE`, when either is missing.
+fn this_boot_loader(
+    image: Option<(String, String)>,
+    partuuid: Option<String>,
+) -> io::Result<((String, String), String)> {
+    let give = |reason: &str| refuse(format!("{reason}; give --efi FILE"));
+    let image = image.ok_or_else(|| {
+        give("this boot recorded no loader file (LoaderImageIdentifier) to install")
+    })?;
+    let partuuid = partuuid.ok_or_else(|| {
+        give(
+            "this boot recorded no loader ESP (LoaderDevicePartUUID is absent or left \
+             from an earlier boot)",
+        )
+    })?;
+    Ok((image, partuuid))
+}
+
+/// Copy `relative` beneath the mounted ESP `root` into `copies` as
+/// `SHA256.efi`, after checking the source as `--efi` is. The copy must hash
+/// to what the check read.
+fn copy_booted(root: &Path, relative: &str, copies: &Path) -> io::Result<EfiFile> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let root = crate::remote_access::open_directory(root)?;
+    let mut source = File::from(
+        crate::openat2_scoped(
+            &root,
+            relative,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(io::Error::from)?,
+    );
+    let checked = EfiFile::read(&Path::new("/").join(relative), &mut source)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(copies)?;
+    let partial = copies.join(format!(
+        ".{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let copied = (|| {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&partial)?;
+        source.seek(SeekFrom::Start(0))?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut count = 0_u64;
+        loop {
+            let n = source.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+            out.write_all(&buffer[..n])?;
+            count += n as u64;
+        }
+        if format!("{:x}", digest.finalize()) != checked.sha256 || count != checked.bytes {
+            return Err(refuse("the loader changed while it was copied"));
+        }
+        let path = copies.join(format!("{}.efi", checked.sha256));
+        std::fs::rename(&partial, &path)?;
+        Ok(path)
+    })();
+    let path = copied.inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })?;
+    let copy = EfiFile::inspect(&path)?;
+    if (copy.sha256.as_str(), copy.bytes) != (checked.sha256.as_str(), checked.bytes) {
+        return Err(refuse("the loader's RAM copy differs from the loader"));
+    }
+    Ok(copy)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn the_booted_loader_needs_this_boots_file_and_esp() {
+        let image = || {
+            Some((
+                "\\EFI\\BOOT\\BOOTX64.EFI".to_owned(),
+                "EFI/BOOT/BOOTX64.EFI".to_owned(),
+            ))
+        };
+        let uuid = || Some("12345678-1234-1234-1234-123456789abc".to_owned());
+        assert_eq!(
+            this_boot_loader(image(), uuid()).unwrap(),
+            (image().unwrap(), uuid().unwrap())
+        );
+        let message = |image, uuid| this_boot_loader(image, uuid).unwrap_err().to_string();
+        assert_eq!(
+            message(None, uuid()),
+            "this boot recorded no loader file (LoaderImageIdentifier) to install; give --efi FILE"
+        );
+        // No LoaderDevicePartUUID set by this boot, as when only one left
+        // from an earlier boot exists: the file's ESP is not guessed.
+        assert_eq!(
+            message(image(), None),
+            "this boot recorded no loader ESP (LoaderDevicePartUUID is absent or left \
+             from an earlier boot); give --efi FILE"
+        );
+    }
+
+    #[test]
+    fn a_booted_loader_is_checked_then_copied_by_its_digest() {
+        let scratch = crate::factory::tests::Scratch::new();
+        let esp = scratch.0.join("esp");
+        let copies = scratch.0.join("copies");
+        std::fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
+        uki(&esp.join("EFI/BOOT/BOOTX64.EFI"));
+        let copy = copy_booted(&esp, "EFI/BOOT/BOOTX64.EFI", &copies).unwrap();
+        let source = EfiFile::inspect(&esp.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
+        assert_eq!((&copy.sha256, copy.bytes), (&source.sha256, source.bytes));
+        assert_eq!(copy.efi, copies.join(format!("{}.efi", source.sha256)));
+        // Copying the same bytes again names the same file; nothing else is left.
+        assert_eq!(
+            copy_booted(&esp, "EFI/BOOT/BOOTX64.EFI", &copies).unwrap(),
+            copy
+        );
+        assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+
+        // Not a zboot UKI: refused, and nothing is copied.
+        std::fs::write(esp.join("EFI/BOOT/other.efi"), b"MZ plain").unwrap();
+        assert!(copy_booted(&esp, "EFI/BOOT/other.efi", &copies).is_err());
+        // A symlink on the ESP is not followed.
+        std::os::unix::fs::symlink("BOOTX64.EFI", esp.join("EFI/BOOT/link.efi")).unwrap();
+        assert!(copy_booted(&esp, "EFI/BOOT/link.efi", &copies).is_err());
+        assert!(copy_booted(&esp, "EFI/BOOT/absent.efi", &copies).is_err());
+        assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+    }
     #[test]
     fn a_missing_uki_is_named() {
         let error = EfiFile::inspect(Path::new("/nonexistent/zboot-test.efi")).unwrap_err();

@@ -449,9 +449,15 @@ pub(super) fn parsed_menu_command(
     entries: &[menu_view::MenuEntry],
 ) -> Result<ParsedCommand> {
     use crate::cli::grammar::Cli;
-    let mut cli =
-        Cli::parse_from_args(std::iter::once("zboot").chain(words.iter().map(String::as_str)))
-            .map_err(|error| refuse(error.to_string()))?;
+    let args: Vec<std::ffi::OsString> = std::iter::once("zboot")
+        .chain(words.iter().map(String::as_str))
+        .map(Into::into)
+        .collect();
+    // DISK left out at the console: the command asks for it when it runs.
+    let mut cli = Cli::parse_from_args(args.clone()).or_else(|error| {
+        crate::cli::pick::missing_disk(&args, &error, crate::cli::pick::terminal())
+            .ok_or_else(|| refuse(error.to_string()))
+    })?;
     let mut bindings = Vec::new();
     for target in cli.command.targets_mut() {
         let (dataset, snapshot) = target
@@ -486,6 +492,7 @@ pub(super) fn boot_shortcut(
     let cli = crate::cli::grammar::Cli {
         verbose: false,
         json: false,
+        choose_disk: false,
         command: crate::cli::grammar::Verb::Boot {
             dataset: Some(request.dataset.clone()),
             kernel: None,
